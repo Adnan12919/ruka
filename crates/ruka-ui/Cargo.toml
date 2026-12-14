@@ -1,0 +1,13 @@
+[package]
+name = "ruka-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ruka-core = { path = "../ruka-core" }
+rune.workspace = true
+rune-kit.workspace = true
+
+[lints]
+workspace = true

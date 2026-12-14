@@ -1,0 +1,6 @@
+/target
+.devenv/
+.direnv/
+*.swp
+*.swo
+.DS_Store

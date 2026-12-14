@@ -1,0 +1,14 @@
+#![forbid(unsafe_code)]
+
+//! Core domain logic for Ruka: zero-extraction CBZ streaming, centralized image format
+//! detection, local library indexing, remote `LibrarySource` sync, reader state,
+//! and mode-aware keybinding registry.
+
+pub mod archive;
+pub mod cover_cache;
+pub mod image_format;
+pub mod input;
+pub mod library;
+pub mod persistence;
+pub mod reader;
+pub mod remote;
