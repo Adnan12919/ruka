@@ -295,16 +295,13 @@ border = "#292e42"
 ring = "#7aa2f7"
 "##;
 
-/// Resolve Ruka's config directory (`$RUKA_CONFIG_DIR`, `$XDG_CONFIG_HOME/ruka`, or `$HOME/.config/ruka`).
+/// Resolve Ruka's config directory (`$RUKA_CONFIG_DIR`, or native platform directory via `rune_core::dirs::AppDirs`).
 pub fn config_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("RUKA_CONFIG_DIR").filter(|s| !s.is_empty()) {
         return PathBuf::from(dir);
     }
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
-        return PathBuf::from(xdg).join("ruka");
-    }
-    if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
-        return PathBuf::from(home).join(".config").join("ruka");
+    if let Some(dirs) = rune_core::dirs::AppDirs::new("ruka") {
+        return dirs.config().to_path_buf();
     }
     std::env::temp_dir().join("ruka")
 }

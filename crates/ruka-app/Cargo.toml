@@ -8,6 +8,7 @@ license.workspace = true
 ruka-core = { path = "../ruka-core" }
 ruka-ui = { path = "../ruka-ui" }
 rune.workspace = true
+rune-core.workspace = true
 rune-kit.workspace = true
 rune-fs-watch.workspace = true
 

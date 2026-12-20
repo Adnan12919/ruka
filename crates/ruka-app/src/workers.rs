@@ -1,21 +1,65 @@
 //! Background CBZ archive reading, page preloading, and multi-threaded import workers.
 
 use std::collections::VecDeque;
-use std::fs::File;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use ruka_core::archive::{CbzArchive, probe_image_dimensions};
+use ruka_core::archive::CbzArchive;
 use ruka_core::cover_cache::{
-    cover_cache_bytes, cover_cache_dir, read_cached_cover, write_cached_cover,
+    cover_cache_bytes, cover_cache_dir, cover_cache_path_with_meta, read_cached_cover_at,
+    write_cached_cover_at,
 };
 use ruka_core::library::{CardSize, LibraryEntry, parse_comic_info_metadata, scan_cbz_folder};
 use ruka_core::persistence::now_epoch_secs;
-use rune::{ImageCache, Waker};
+use rune::{ImageCache, ImageLimits, SurfaceFit, Waker};
 
 use crate::state::{ImportCmd, ReaderCmd, WorkerOut};
+
+/// Canonical native image limits for comic pages:
+/// - `gpu_only(true)` releases decoded CPU RGBA8 buffers after GPU upload (huge RAM savings).
+/// - `first_frame_only(true)` prevents multi-frame decoding stalls on animated GIF/WebP/APNG.
+const PAGE_IMAGE_LIMITS: ImageLimits = ImageLimits::new()
+    .with_gpu_only(true)
+    .with_first_frame_only(true);
+
+/// Canonical native image limits for library cover posters.
+const COVER_IMAGE_LIMITS: ImageLimits = ImageLimits::new()
+    .with_gpu_only(true)
+    .with_first_frame_only(true);
+
+/// Probe upright `[width, height]` from encoded image bytes via Rune's native bounded header
+/// probe (`probe_raster`: PNG/APNG, JPEG, WebP, GIF, BMP, ICO, AVIF, JXL, HEIF, EXR, KTX2 + EXIF/`irot`).
+pub(crate) fn probe_upright_dims(bytes: &[u8]) -> Option<(u32, u32)> {
+    let info = rune::probe_raster(bytes, ImageLimits::new()).ok()?;
+    let [w, h] = info.upright_size.unwrap_or(info.encoded_size);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+fn cover_cache_path_for(cover_dir: &Path, archive_path: &Path) -> Option<PathBuf> {
+    let meta = fs::metadata(archive_path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some(cover_cache_path_with_meta(
+        cover_dir,
+        archive_path,
+        meta.len(),
+        mtime,
+    ))
+}
+
+fn load_cover_poster(cache: &ImageCache, bytes: Vec<u8>) -> rune::Image {
+    let target = [
+        CardSize::ExtraLarge.width(),
+        CardSize::ExtraLarge.cover_height(),
+    ];
+    cache.load_resized_with_limits(bytes, target, 2.0, SurfaceFit::Fill, COVER_IMAGE_LIMITS)
+}
 
 pub fn preload_window(
     cbz: &mut CbzArchive<File>,
@@ -81,8 +125,8 @@ pub fn preload_window(
         }
         match cbz.read_page_bytes(idx) {
             Ok(bytes) => {
-                let dims = probe_image_dimensions(&bytes);
-                let img = cache.load(bytes);
+                let dims = probe_upright_dims(&bytes);
+                let img = cache.load_with_limits(bytes, PAGE_IMAGE_LIMITS);
                 img.warm();
                 if let Ok(mut guard) = out.lock() {
                     // Only commit if this task is still the active generation (`Arc::ptr_eq`).
@@ -122,11 +166,34 @@ pub fn preload_window(
     waker();
 }
 
+#[cfg(test)]
 pub fn index_cbz_entry(
     path: &Path,
     cbz: &mut CbzArchive<File>,
     cache: &ImageCache,
     out: &Arc<Mutex<WorkerOut>>,
+) {
+    let cover_dir = cover_cache_dir();
+    index_cbz_entry_in(path, cbz, cache, out, &cover_dir);
+}
+
+fn index_cbz_entry_in(
+    path: &Path,
+    cbz: &mut CbzArchive<File>,
+    cache: &ImageCache,
+    out: &Arc<Mutex<WorkerOut>>,
+    cover_dir: &Path,
+) {
+    let cache_path = cover_cache_path_for(cover_dir, path);
+    index_cbz_entry_with_cache(path, cbz, cache, out, cache_path.as_deref());
+}
+
+fn index_cbz_entry_with_cache(
+    path: &Path,
+    cbz: &mut CbzArchive<File>,
+    cache: &ImageCache,
+    out: &Arc<Mutex<WorkerOut>>,
+    cache_path: Option<&Path>,
 ) {
     let fallback_title = path
         .file_stem()
@@ -139,13 +206,13 @@ pub fn index_cbz_entry(
         .and_then(|m| m.comic_info_xml)
         .map(|x| parse_comic_info_metadata(&x))
         .unwrap_or_default();
-    let cover_dir = cover_cache_dir();
-    let cover_w = CardSize::ExtraLarge.width();
-    let cover = if let Some(cached) = read_cached_cover(&cover_dir, path) {
-        Some(cache.load_scaled(cached, cover_w, 2.0))
+    let cover = if let Some(cached) = cache_path.and_then(read_cached_cover_at) {
+        Some(load_cover_poster(cache, cached))
     } else if let Ok(bytes) = cbz.read_page_bytes(cbz.cover_page_index()) {
-        let _ = write_cached_cover(&cover_dir, path, &bytes);
-        Some(cache.load_scaled(bytes, cover_w, 2.0))
+        if let Some(cp) = cache_path {
+            let _ = write_cached_cover_at(cp, &bytes);
+        }
+        Some(load_cover_poster(cache, bytes))
     } else {
         None
     };
@@ -199,6 +266,7 @@ pub fn spawn_import_pool(
         let out = out.clone();
         let waker = waker.clone();
         let wake_state = wake_state.clone();
+        let cover_dir = cover_cache_dir();
         std::thread::spawn(move || loop {
             let path = {
                 let Ok(mut guard) = q.0.lock() else { return };
@@ -219,27 +287,38 @@ pub fn spawn_import_pool(
                     )
                 })
                 .unwrap_or((false, false));
-            if !path.exists() {
+            let Some(cache_path) = cover_cache_path_for(&cover_dir, &path) else {
                 if let Ok(mut guard) = out.lock() {
                     guard.missing_paths.insert(path.clone());
                 }
-            } else if has_entry && !has_cover {
-                if let Some(cached) = read_cached_cover(&cover_cache_dir(), &path) {
-                    let img = cache.load_scaled(cached, CardSize::ExtraLarge.width(), 2.0);
+                let remaining = if let Ok(mut guard) = out.lock() {
+                    guard.import_in_flight = guard.import_in_flight.saturating_sub(1);
+                    guard.import_in_flight
+                } else {
+                    0
+                };
+                if remaining == 0 {
+                    waker();
+                }
+                continue;
+            };
+            if has_entry && !has_cover {
+                if let Some(cached) = read_cached_cover_at(&cache_path) {
+                    let img = load_cover_poster(&cache, cached);
                     if let Ok(mut guard) = out.lock() {
                         guard.missing_paths.remove(&path);
-                        guard.covers.insert(path.clone(), img);
+                        guard.covers.insert(path, img);
                     }
                 } else if let Ok(file) = File::open(&path)
                     && let Ok(mut cbz) = CbzArchive::open(file)
                 {
-                    index_cbz_entry(&path, &mut cbz, &cache, &out);
+                    index_cbz_entry_with_cache(&path, &mut cbz, &cache, &out, Some(&cache_path));
                 }
             } else if !(has_entry && has_cover)
                 && let Ok(file) = File::open(&path)
                 && let Ok(mut cbz) = CbzArchive::open(file)
             {
-                index_cbz_entry(&path, &mut cbz, &cache, &out);
+                index_cbz_entry_with_cache(&path, &mut cbz, &cache, &out, Some(&cache_path));
             }
 
             let remaining = if let Ok(mut guard) = out.lock() {
@@ -311,6 +390,7 @@ pub fn spawn_reader_worker(
         let mut active_archive_path: Option<PathBuf> = None;
         let mut pending: Option<ReaderCmd> = None;
 
+        let cover_dir = cover_cache_dir();
         loop {
             let cmd = match pending.take() {
                 Some(c) => c,
@@ -398,7 +478,7 @@ pub fn spawn_reader_worker(
                                 .lock()
                                 .is_ok_and(|g| g.library.get_by_path(&path).is_some());
                             if !already_indexed {
-                                index_cbz_entry(&path, &mut cbz, &cache, &out);
+                                index_cbz_entry_in(&path, &mut cbz, &cache, &out, &cover_dir);
                                 waker();
                             }
                             active_archive_path = Some(path.clone());

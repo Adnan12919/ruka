@@ -1,22 +1,59 @@
 //! Reader canvas view: single/double spreads, Webtoon `virtual_rows`, empty state,
 //! backdrop color, lateral click zones/chevrons, and context menu.
 
-use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::sync::atomic::Ordering;
 
 use ruka_core::input::{Action, shortcut_hint};
+use ruka_core::persistence::now_epoch_secs;
 use ruka_core::reader::{FitMode, ReadingDirection};
 use ruka_ui::icons;
 use ruka_ui::image_pipeline::page_el;
 use ruka_ui::primitives::{apply_frost, apply_surface_material, ruka_scrollbar_style};
 use ruka_ui::theme::backdrop_color;
 use rune::{
-    Cursor, El, GrowthSpec, Image, MagnifyEvent, ScrollSpec, Tx, col, el, icon, row, text,
+    Anim, Cursor, Curve, Easing, El, GrowthSpec, Image, MagnifyEvent, ScrollSpec, SurfaceFit,
+    Transition, Tx, col, el, icon, row, text,
 };
 use rune_kit::zoom_pan::ZoomPanView;
 use rune_kit::{Canvas, MenuItem, ScrollBar, Slider, Spinner, context_menu};
 
 use crate::state::{ReaderCmd, State, WorkerOut};
+
+/// Fixed-capacity stack buffer implementing `fmt::Write` for zero-allocation inline
+/// `El::virtual_rows_key_with` row keys (`page-{i}`).
+struct StackKey<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackKey<N> {
+    const fn new() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl<const N: usize> std::fmt::Write for StackKey<N> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        let avail = N.saturating_sub(self.len);
+        let take = bytes.len().min(avail);
+        self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+        self.len += take;
+        if take == bytes.len() {
+            Ok(())
+        } else {
+            Err(std::fmt::Error)
+        }
+    }
+}
 
 /// Natural pixel dimensions for a single page or side-by-side spread.
 pub fn reader_content_size(left: Option<&Image>, right: Option<&Image>) -> [f32; 2] {
@@ -106,47 +143,168 @@ pub fn reader_view(
     }
 
     let canvas = if s.direction == ReadingDirection::VerticalScroll {
-        col()
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec::default())
+        let zoom = s.webtoon_zoom.clamp(0.5, 4.0);
+        let zoom_version = (zoom * 100.0).round() as u32;
+        let base_w = (pane_size[0] - 2.0 * s.webtoon_padding).max(200.0);
+        let zoomed_w = (base_w * zoom).max(160.0);
+        let estimated_h = (zoomed_w * 1.4).clamp(320.0, 4800.0);
+        let gap = if s.webtoon_gapless { 0.0 } else { 8.0 };
+        let heights_version = (
+            out.dims_version,
+            zoom_version,
+            s.webtoon_padding.to_bits(),
+            s.webtoon_gapless,
+            pane_size[0].to_bits(),
+        );
+        let caption_font = k.ty.caption();
+        let muted_color = k.c.text_muted;
+        let rows_col = col()
+            .key("reader-webtoon-rows")
             .growth(GrowthSpec::default())
-            .virtual_rows::<State>(
+            .virtual_fill(rune::VirtualFill::Eager)
+            .virtual_rows_key_with::<State>(
                 out.page_count,
-                960.0,
-                |_, i| Cow::Owned(format!("page-{i}")),
+                estimated_h,
+                |_, i, emit| {
+                    let mut buf = StackKey::<22>::new();
+                    let _ = write!(&mut buf, "page-{i}");
+                    emit(buf.as_str());
+                },
                 move |st, i| {
-                    // Avoid jumping saved progress far ahead due to virtual_rows overscan.
-                    let prev_page = st.last_webtoon_page.load(Ordering::Relaxed);
-                    if prev_page == usize::MAX || i.abs_diff(prev_page) <= 3 {
-                        st.last_webtoon_page.store(i, Ordering::Relaxed);
-                    }
-                    let img = st
+                    // Keep row building strictly pure: no state mutations or worker sends here.
+                    let (img, dims) = st
                         .out
                         .lock()
                         .ok()
-                        .and_then(|o| o.pages.get(&i).cloned());
+                        .map(|o| {
+                            let img = o.pages.get(&i).cloned();
+                            let dims = img
+                                .as_ref()
+                                .and_then(Image::size)
+                                .or_else(|| o.probed_dims.get(&i).map(|&(w, h)| [w, h]));
+                            (img, dims)
+                        })
+                        .unwrap_or((None, None));
+                    let pad = st.webtoon_padding;
+                    let gap = if st.webtoon_gapless { 0.0 } else { 8.0 };
+                    let row_w = ((pane_size[0] - 2.0 * pad).max(160.0)
+                        * st.webtoon_zoom.clamp(0.5, 4.0))
+                    .max(160.0);
+                    let row_h = dims.map_or(estimated_h, |[w, h]| {
+                        (row_w * (h.max(1) as f32 / w.max(1) as f32)).max(64.0)
+                    });
                     if let Some(img) = img {
                         img.warm();
-                        let gap = if st.webtoon_gapless { 0.0 } else { 8.0 };
-                        let pad = st.webtoon_padding;
-                        el().w_full()
-                            .center()
-                            .px(pad)
-                            .pb(gap)
-                            .child(page_el(&img, FitMode::FitWidth))
+                        el().w_full().center().px(pad).pb(gap).child(
+                            el().w(row_w)
+                                .h(row_h)
+                                .pixels_fit(img.pixels(), SurfaceFit::Fit),
+                        )
                     } else {
-                        if st.last_webtoon_prefetch.swap(i, Ordering::Relaxed) != i
-                            && let Some(tx) = &st.reader_tx
-                        {
-                            let _ = tx.send(ReaderCmd::LoadWindow(i));
-                        }
-                        el().w_full().h(pane_size[1].max(600.0)).center()
+                        el().w_full().h(row_h).pb(gap).center().child(
+                            text(format!("Page {}", i + 1))
+                                .font(caption_font)
+                                .color(muted_color),
+                        )
                     }
                 },
             )
+            .virtual_row_heights::<State, _>(move |st, i| {
+                let dims = st.out.lock().ok().and_then(|o| {
+                    o.probed_dims
+                        .get(&i)
+                        .copied()
+                        .or_else(|| o.pages.get(&i).and_then(Image::size).map(|[w, h]| (w, h)))
+                });
+                dims.map(|(w, h)| {
+                    (zoomed_w * (h.max(1) as f32 / w.max(1) as f32)).max(64.0) + gap
+                })
+            })
+            .virtual_row_heights_version(heights_version)
+            .virtual_rows_version(zoom_version)
+            .virtual_overscan(1.0, 0.25)
+            .on_visible_rows(|st: &mut State, range| {
+                if range.is_empty() || st.pending_webtoon_scroll_page.get().is_some() {
+                    return false;
+                }
+                let top = range.start;
+                let (updated, missing_visible) = {
+                    let Ok(mut out) = st.out.lock() else {
+                        return false;
+                    };
+                    if out.page_count == 0 {
+                        return false;
+                    }
+                    let target = top.min(out.page_count - 1);
+                    let win_end = range.end.saturating_add(2).min(out.page_count);
+                    let missing = (target..win_end).any(|idx| {
+                        !out.pages.contains_key(&idx) && !out.failed_pages.contains(&idx)
+                    });
+                    let changed = if target != out.current_page {
+                        out.current_page = target;
+                        let path = out.active_path.clone();
+                        if let Some(ref p) = path
+                            && !st.incognito
+                        {
+                            out.library.set_progress(p, target);
+                        }
+                        Some((path, target))
+                    } else {
+                        None
+                    };
+                    (changed, missing)
+                };
+                if missing_visible
+                    && st.last_webtoon_prefetch.swap(top, Ordering::Relaxed) != top
+                    && let Some(tx) = &st.reader_tx
+                {
+                    let _ = tx.send(ReaderCmd::LoadWindow(top));
+                }
+                if let Some((path, target)) = updated {
+                    if !st.incognito
+                        && let Some(p) = path
+                    {
+                        let entry = st.progress_meta.entry(p).or_default();
+                        entry.last_page = target;
+                        entry.last_read_epoch_secs = now_epoch_secs();
+                        st.progress_version = st.progress_version.wrapping_add(1);
+                        st.schedule_save();
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+        let rows_col = if zoom > 1.01 {
+            rows_col.w(zoomed_w + 2.0 * s.webtoon_padding)
+        } else {
+            rows_col.w_full()
+        };
+        let mut scroller = col()
+            .key("reader-webtoon-scroll")
+            .w_full()
+            .h_full()
+            .min_h(0.0);
+        if zoom > 1.01 {
+            scroller = scroller.scroll_xy();
+        } else {
+            scroller = scroller.scroll(ScrollSpec::default());
+        }
+        scroller
+            .child(rows_col)
             .scroll_bar_styled(ruka_scrollbar_style(k))
+            .on_magnify(|st: &mut State, ev: MagnifyEvent, tx: &mut Tx| {
+                if !ev.delta.is_finite() {
+                    return false;
+                }
+                if ev.delta != 0.0 {
+                    let factor = (1.0 + ev.delta).clamp(0.5, 2.0);
+                    if st.set_webtoon_zoom(st.webtoon_zoom * factor) {
+                        tx.instant();
+                    }
+                }
+                true
+            })
     } else {
         let narrow = s.viewport_narrow.load(Ordering::Relaxed);
         let plan = s.build_spread_plan(out, narrow);
@@ -169,12 +327,23 @@ pub fn reader_view(
         } else {
             // Key the spread container by `(left_idx, right_idx)` so turning pages mounts the
             // new spread immediately at its exact final scale & dimensions (zero zoom/stretch
-            // spring interpolation between old and new page aspect ratios).
+            // spring interpolation between old and new page aspect ratios), and drives the page-turn
+            // slide natively on Rune's shared render clock with zero `poll()` busy loops.
             let mut r = row()
                 .key(format!("reader-spread-{left_idx:?}-{right_idx:?}"))
                 .w_full()
                 .h_full()
                 .gap(4.0);
+            if s.slide_dir != 0.0 && !s.reduced_motion.load(Ordering::Relaxed) {
+                r = r
+                    .transition(Transition::asymmetric(
+                        Transition::offset(s.slide_dir * pane_size[0] * 0.12, 0.0),
+                        Transition::none(),
+                    ))
+                    .transition_motion(Curve::tween(0.14, Easing::EASE_OUT), Anim::INSTANT);
+            } else {
+                r = r.transition(Transition::none());
+            }
             if let Some(img) = left_img {
                 r = r.child(
                     el().grow(1.0)
@@ -205,39 +374,39 @@ pub fn reader_view(
 
     let trigger = canvas.on_secondary_press(|st: &mut State, p, _| st.reader_menu = Some(p));
 
-    let mut menu = context_menu("reader-menu", trigger, s.reader_menu).item(
-        MenuItem::new("Bookmark Page")
-            .icon(&icons::BOOKMARK)
-            .shortcut(shortcut_hint(Action::ToggleBookmark, s.input_mode))
-            .on_select(|st: &mut State| {
-                st.reader_menu = None;
-                st.toggle_bookmark();
-            }),
-    );
-    if let Some(prev) = s.jump_history {
-        menu = menu.item(
-            MenuItem::new(format!("Jump Back (p.{})", prev + 1))
-                .icon(&icons::CHEVRON_LEFT)
-                .on_select(move |st: &mut State| {
-                    st.reader_menu = None;
-                    st.jump_to_page(prev);
-                }),
-        );
-    }
-    let mut sorted_bm: Vec<usize> = s.bookmarks.iter().copied().collect();
-    sorted_bm.sort_unstable();
-    for bm in sorted_bm.into_iter().take(5) {
-        menu = menu.item(
-            MenuItem::new(format!("Bookmark: p.{}", bm + 1))
+    let menu_trigger = if s.reader_menu.is_some() {
+        let mut menu = context_menu("reader-menu", trigger, s.reader_menu).item(
+            MenuItem::new("Bookmark Page")
                 .icon(&icons::BOOKMARK)
-                .on_select(move |st: &mut State| {
+                .shortcut(shortcut_hint(Action::ToggleBookmark, s.input_mode))
+                .on_select(|st: &mut State| {
                     st.reader_menu = None;
-                    st.jump_to_page(bm);
+                    st.toggle_bookmark();
                 }),
         );
-    }
-    let menu_trigger = menu
-        .item(
+        if let Some(prev) = s.jump_history {
+            menu = menu.item(
+                MenuItem::new(format!("Jump Back (p.{})", prev + 1))
+                    .icon(&icons::CHEVRON_LEFT)
+                    .on_select(move |st: &mut State| {
+                        st.reader_menu = None;
+                        st.jump_to_page(prev);
+                    }),
+            );
+        }
+        let mut sorted_bm: Vec<usize> = s.bookmarks.iter().copied().collect();
+        sorted_bm.sort_unstable();
+        for bm in sorted_bm.into_iter().take(5) {
+            menu = menu.item(
+                MenuItem::new(format!("Bookmark: p.{}", bm + 1))
+                    .icon(&icons::BOOKMARK)
+                    .on_select(move |st: &mut State| {
+                        st.reader_menu = None;
+                        st.jump_to_page(bm);
+                    }),
+            );
+        }
+        menu.item(
             MenuItem::new("Bookmarks…")
                 .icon(&icons::LIST)
                 .shortcut(shortcut_hint(Action::ToggleBookmarksDrawer, s.input_mode))
@@ -333,42 +502,24 @@ pub fn reader_view(
                 })
                 .on_select(|st: &mut State| {
                     st.reader_menu = None;
-                    st.direction = st.direction.next();
-                    if st.direction != ReadingDirection::VerticalScroll {
-                        st.prev_non_webtoon_dir = st.direction;
-                    }
-                    st.show_toast(st.direction.label());
-                    st.schedule_save();
+                    st.set_direction(st.direction.next());
                 }),
         )
         .on_close(|st: &mut State| st.reader_menu = None)
-        .build(k, overlays);
+        .build(k, overlays)
+    } else {
+        trigger
+    };
 
-    // Slide ONLY the transparent inner page layer so the frosted glass backdrop (`layered.fill(bg)`),
-    // lateral click zones, and floating scrubber pill stay 100% stationary during page turns.
-    let mut slide_layer = el()
-        .w_full()
-        .h_full()
-        .clip_soft(0.0)
-        .child(menu_trigger.w_full().h_full());
-    if let Some(started) = s.slide_started
-        && s.direction != ReadingDirection::VerticalScroll
-        && !s.reduced_motion.load(Ordering::Relaxed)
-    {
-        let dur = s.slide_duration.as_secs_f32().max(0.001);
-        let t = (started.elapsed().as_secs_f32() / dur).clamp(0.0, 1.0);
-        // Cubic ease-out remaining offset so behavior is identical at any refresh rate.
-        let eased_rem = (1.0 - t).powi(3);
-        let offset_x = s.slide_dir * pane_size[0] * 0.12 * eased_rem;
-        slide_layer = slide_layer.transform_matrix([1.0, 0.0, 0.0, 1.0, offset_x, 0.0]);
-    }
+    // Frosted glass backdrop (`layered.fill(bg)`), lateral click zones, and floating scrubber
+    // pill stay 100% stationary because only the keyed spread inside `Canvas` transitions.
     let mut layered = el()
         .w_full()
         .h_full()
         .fill(bg)
         .grow(1.0)
         .clip_soft(0.0)
-        .child(slide_layer);
+        .child(menu_trigger.w_full().h_full());
     if s.direction != ReadingDirection::VerticalScroll && s.zoom_pan.fitted() {
         let rtl = s.direction == ReadingDirection::RightToLeft;
         let zone_w = (pane_size[0] * 0.22).clamp(56.0, 220.0);

@@ -1,8 +1,8 @@
 //! Versioned atomic JSON persistence and debounced background save worker.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
@@ -21,16 +21,13 @@ pub const STATE_VERSION: u32 = 1;
 const DEBOUNCE_DELAY: Duration = Duration::from_millis(500);
 const MAX_DEBOUNCE_DELAY: Duration = Duration::from_millis(2000);
 
-/// Resolve Ruka's data directory (`$RUKA_DATA_DIR`, `$XDG_DATA_HOME/ruka`, or `$HOME/.local/share/ruka`).
+/// Resolve Ruka's data directory (`$RUKA_DATA_DIR`, or native platform directory via `rune_core::dirs::AppDirs`).
 pub fn data_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("RUKA_DATA_DIR").filter(|s| !s.is_empty()) {
         return PathBuf::from(dir);
     }
-    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|s| !s.is_empty()) {
-        return PathBuf::from(xdg).join("ruka");
-    }
-    if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
-        return PathBuf::from(home).join(".local/share/ruka");
+    if let Some(dirs) = rune_core::dirs::AppDirs::new("ruka") {
+        return dirs.data().to_path_buf();
     }
     std::env::temp_dir().join("ruka")
 }
@@ -192,30 +189,12 @@ pub fn load_state(path: &Path) -> PersistedState {
     }
 }
 
-/// Atomically write `state` to `path` via temp file + `sync_all` + rename.
+/// Atomically write `state` to `path` via native `rune_core::fs::write_atomic`
+/// (`create_new(true)` symlink safety, `sync_all`, and Windows sharing-violation retry).
 pub fn save_state_atomic(path: &Path, state: &PersistedState) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut tmp_name = path.as_os_str().to_os_string();
-    tmp_name.push(format!(".tmp.{}", std::process::id()));
-    let tmp_path = PathBuf::from(tmp_name);
-
     let json =
         serde_json::to_vec(state).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-
-    let write_res = (|| -> io::Result<()> {
-        let mut file = File::create(&tmp_path)?;
-        file.write_all(&json)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    fs::rename(&tmp_path, path)?;
-    Ok(())
+    rune_core::fs::write_atomic(path, &json)
 }
 
 enum SaveCmd {

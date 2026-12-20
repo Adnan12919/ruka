@@ -1,9 +1,11 @@
 //! Local CBZ library index, folder scanner, and `ComicInfo.xml` metadata extractor.
 
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use rune_core::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::archive::natural_cmp;
@@ -64,6 +66,15 @@ impl LibraryFilter {
             Self::Reading => "Reading",
             Self::Unread => "Unread",
             Self::Completed => "Completed",
+        }
+    }
+
+    pub fn matches(self, e: &LibraryEntry) -> bool {
+        match self {
+            Self::All => true,
+            Self::Unread => e.last_page == 0,
+            Self::Reading => e.last_page > 0 && e.last_page + 1 < e.page_count.max(1),
+            Self::Completed => e.page_count > 0 && e.last_page + 1 >= e.page_count,
         }
     }
 }
@@ -190,7 +201,7 @@ pub struct LibraryIndex {
     entries: Vec<LibraryEntry>,
     /// Parallel lowercase `(title, series)` keys for zero-allocation filtering/grouping.
     search_keys: Vec<(String, Option<String>)>,
-    by_path: HashMap<PathBuf, usize>,
+    by_path: FxHashMap<PathBuf, usize>,
     version: u64,
 }
 
@@ -216,7 +227,7 @@ impl LibraryIndex {
         let mut out = Self {
             entries: Vec::with_capacity(entries.len()),
             search_keys: Vec::with_capacity(entries.len()),
-            by_path: HashMap::with_capacity(entries.len()),
+            by_path: FxHashMap::with_capacity_and_hasher(entries.len(), Default::default()),
             version: 0,
         };
         for entry in entries {
@@ -285,40 +296,39 @@ impl LibraryIndex {
 
     /// Return entry indices matching `query` in O(N), sorted naturally by title.
     pub fn query_indices(&self, query: &str, ascending: bool) -> Vec<usize> {
-        self.query_sorted(query, SortBy::Title, ascending, LibraryFilter::All, &HashMap::new())
+        self.query_sorted(query, SortBy::Title, ascending, LibraryFilter::All, |_| (0, 0))
     }
 
     /// Return entry indices matching `query` and `filter`, sorted by `sort_by`.
+    /// Accepts a zero-allocation `timestamp_of` lookup returning `(last_read, date_added)`.
     pub fn query_sorted(
         &self,
         query: &str,
         sort_by: SortBy,
         ascending: bool,
         filter: LibraryFilter,
-        timestamps: &HashMap<PathBuf, (u64, u64)>,
+        timestamp_of: impl Fn(&Path) -> (u64, u64),
     ) -> Vec<usize> {
-        let q = query.trim().to_ascii_lowercase();
+        let trimmed = query.trim();
+        let q: Cow<'_, str> = if trimmed.is_empty() {
+            Cow::Borrowed("")
+        } else if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(trimmed.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(trimmed)
+        };
         let mut out: Vec<usize> = (0..self.entries.len())
             .filter(|&i| {
                 let e = &self.entries[i];
-                let matches_filter = match filter {
-                    LibraryFilter::All => true,
-                    LibraryFilter::Unread => e.last_page == 0,
-                    LibraryFilter::Reading => {
-                        e.last_page > 0 && e.last_page + 1 < e.page_count.max(1)
-                    }
-                    LibraryFilter::Completed => {
-                        e.page_count > 0 && e.last_page + 1 >= e.page_count
-                    }
-                };
-                if !matches_filter {
+                if !filter.matches(e) {
                     return false;
                 }
                 if q.is_empty() {
                     return true;
                 }
                 let (ref title_l, ref series_l) = self.search_keys[i];
-                title_l.contains(&q) || series_l.as_deref().is_some_and(|s| s.contains(&q))
+                title_l.contains(q.as_ref())
+                    || series_l.as_deref().is_some_and(|s| s.contains(q.as_ref()))
             })
             .collect();
 
@@ -328,13 +338,13 @@ impl LibraryIndex {
             let ord = match sort_by {
                 SortBy::Title => natural_cmp(&ea.title, &eb.title),
                 SortBy::LastRead => {
-                    let ta = timestamps.get(&ea.path).map_or(0, |t| t.0);
-                    let tb = timestamps.get(&eb.path).map_or(0, |t| t.0);
+                    let ta = timestamp_of(&ea.path).0;
+                    let tb = timestamp_of(&eb.path).0;
                     ta.cmp(&tb).then_with(|| natural_cmp(&ea.title, &eb.title))
                 }
                 SortBy::DateAdded => {
-                    let ta = timestamps.get(&ea.path).map_or(0, |t| t.1);
-                    let tb = timestamps.get(&eb.path).map_or(0, |t| t.1);
+                    let ta = timestamp_of(&ea.path).1;
+                    let tb = timestamp_of(&eb.path).1;
                     ta.cmp(&tb).then_with(|| natural_cmp(&ea.title, &eb.title))
                 }
                 SortBy::Progress => {
@@ -403,10 +413,29 @@ impl LibraryIndex {
 
     /// Group library entries by `series` (case-insensitive) or parent directory name in O(N log N).
     pub fn series_groups(&self, query: &str, ascending: bool) -> Vec<SeriesGroup> {
-        let q = query.trim().to_ascii_lowercase();
-        let mut by_key: HashMap<String, (String, Vec<usize>)> = HashMap::new();
+        self.series_groups_filtered(query, ascending, LibraryFilter::All)
+    }
+
+    pub fn series_groups_filtered(
+        &self,
+        query: &str,
+        ascending: bool,
+        filter: LibraryFilter,
+    ) -> Vec<SeriesGroup> {
+        let trimmed = query.trim();
+        let q: Cow<'_, str> = if trimmed.is_empty() {
+            Cow::Borrowed("")
+        } else if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(trimmed.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(trimmed)
+        };
+        let mut by_key: FxHashMap<String, (String, Vec<usize>)> = FxHashMap::default();
 
         for (idx, entry) in self.entries.iter().enumerate() {
+            if !filter.matches(entry) {
+                continue;
+            }
             let group_ref = entry
                 .series
                 .as_deref()
@@ -428,7 +457,7 @@ impl LibraryIndex {
             } else {
                 std::borrow::Cow::Owned(group_ref.to_ascii_lowercase())
             };
-            if !q.is_empty() && !key.contains(&q) && !title_l.contains(&q) {
+            if !q.is_empty() && !key.contains(q.as_ref()) && !title_l.contains(q.as_ref()) {
                 continue;
             }
             if let Some((_, indices)) = by_key.get_mut(key.as_ref()) {
@@ -476,6 +505,48 @@ impl LibraryIndex {
             if ascending { ord } else { ord.reverse() }
         });
         groups
+    }
+
+    /// Collect a single [`SeriesGroup`] matching `name` without grouping unrelated series.
+    pub fn series_group_by_name(&self, name: &str) -> Option<SeriesGroup> {
+        let mut entry_indices = Vec::new();
+        let mut total_pages = 0usize;
+        let mut read_pages = 0usize;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let group_ref = entry
+                .series
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    entry
+                        .path
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                })
+                .unwrap_or(entry.title.as_str());
+            if group_ref.eq_ignore_ascii_case(name) {
+                entry_indices.push(idx);
+                total_pages += entry.page_count;
+                if entry.page_count > 0 {
+                    read_pages += (entry.last_page + 1).min(entry.page_count);
+                }
+            }
+        }
+        if entry_indices.is_empty() {
+            return None;
+        }
+        entry_indices.sort_by(|&a, &b| {
+            crate::archive::natural_cmp(&self.entries[a].title, &self.entries[b].title)
+        });
+        let cover_path = self.entries[entry_indices[0]].path.clone();
+        Some(SeriesGroup {
+            name: name.to_owned(),
+            cover_path,
+            entry_indices,
+            total_pages,
+            read_pages,
+        })
     }
 }
 
@@ -628,28 +699,20 @@ pub fn normalize_series_name(raw: &str) -> Option<String> {
     if out.is_empty() { None } else { Some(out) }
 }
 
-/// Format a UNIX epoch timestamp (seconds) as a concise UTC `YYYY-MM-DD HH:MM UTC` string.
+/// Format a UNIX epoch timestamp (seconds) as a concise UTC `YYYY-MM-DD HH:MM UTC` string
+/// using native `rune_core::time::LocalTime`.
 pub fn format_utc_timestamp(epoch_secs: u64) -> String {
     if epoch_secs == 0 {
         return "Never".to_owned();
     }
-    let days = (epoch_secs / 86_400) as i64;
-    let secs_of_day = epoch_secs % 86_400;
-    let hour = secs_of_day / 3_600;
-    let min = (secs_of_day % 3_600) / 60;
-
-    // Howard Hinnant's civil-from-days algorithm (exact Gregorian calendar, no unsafe/deps).
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02} UTC")
+    let epoch_ms = i64::try_from(epoch_secs)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1_000);
+    let t = rune_core::time::LocalTime::at_offset(epoch_ms, 0);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02} UTC",
+        t.year, t.month, t.day, t.hour, t.minute
+    )
 }
 
 #[cfg(test)]
@@ -793,7 +856,7 @@ mod tests {
             last_page: 5,
             ..Default::default()
         });
-        let asc = idx.query_sorted("", SortBy::Progress, true, LibraryFilter::All, &HashMap::new());
+        let asc = idx.query_sorted("", SortBy::Progress, true, LibraryFilter::All, |_| (0, 0));
         // Alpha and Beta both score 0 (tie-broken by title), Gamma is ahead of both.
         assert_eq!(asc, vec![0, 1, 2]);
     }
@@ -826,5 +889,51 @@ mod tests {
         let q = idx.query_indices("three", true);
         assert_eq!(q.len(), 1);
         assert_eq!(idx.get(q[0]).map(|e| e.title.as_str()), Some("Three"));
+    }
+
+    #[test]
+    fn series_groups_filtered_and_lookup_by_name_match_filter_state() {
+        let mut idx = LibraryIndex::default();
+        idx.upsert(LibraryEntry {
+            path: PathBuf::from("/manga/Alpha/vol1.cbz"),
+            title: "Alpha Vol 1".into(),
+            series: Some("Alpha".into()),
+            page_count: 100,
+            last_page: 25,
+            ..Default::default()
+        });
+        idx.upsert(LibraryEntry {
+            path: PathBuf::from("/manga/Beta/vol1.cbz"),
+            title: "Beta Vol 1".into(),
+            series: Some("Beta".into()),
+            page_count: 50,
+            last_page: 0,
+            ..Default::default()
+        });
+        idx.upsert(LibraryEntry {
+            path: PathBuf::from("/manga/Gamma/vol1.cbz"),
+            title: "Gamma Vol 1".into(),
+            series: Some("Gamma".into()),
+            page_count: 40,
+            last_page: 39,
+            ..Default::default()
+        });
+
+        let reading = idx.series_groups_filtered("", true, LibraryFilter::Reading);
+        assert_eq!(reading.len(), 1);
+        assert_eq!(reading[0].name, "Alpha");
+
+        let unread = idx.series_groups_filtered("", true, LibraryFilter::Unread);
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].name, "Beta");
+
+        let completed = idx.series_groups_filtered("", true, LibraryFilter::Completed);
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].name, "Gamma");
+
+        let single = idx.series_group_by_name("alpha").expect("alpha series");
+        assert_eq!(single.entry_indices.len(), 1);
+        assert_eq!(single.total_pages, 100);
+        assert!(idx.series_group_by_name("Missing").is_none());
     }
 }

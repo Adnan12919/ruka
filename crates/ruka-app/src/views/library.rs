@@ -1,10 +1,10 @@
 //! Library card grid, context menus, series details, and continue reading views.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
-use ruka_core::library::{LibraryEntry, LibraryFilter, SeriesGroup, SortBy};
+use ruka_core::library::{LibraryFilter, SeriesGroup, SortBy};
 use ruka_ui::icons;
 use ruka_ui::primitives::{
     MediaCardProps, apply_frost, media_card, ruka_scrollbar_style, scroll_view,
@@ -30,6 +30,9 @@ fn library_item_menu(
     k: &rune_kit::Kit,
     overlays: &mut Vec<El>,
 ) -> El {
+    if anchor.is_none() {
+        return el().child(trigger);
+    }
     if selected && selected_count > 1 {
         return context_menu(menu_key, trigger, anchor)
             .item(
@@ -203,6 +206,9 @@ fn series_group_menu(
     k: &rune_kit::Kit,
     overlays: &mut Vec<El>,
 ) -> El {
+    if anchor.is_none() {
+        return el().child(trigger);
+    }
     let open_name = group_name.clone();
     let read_paths = paths.clone();
     let unread_paths = paths.clone();
@@ -262,9 +268,10 @@ pub fn library_view(
     s: &State,
     out: Option<&WorkerOut>,
     pane_w: f32,
-    k: &rune_kit::Kit,
+    k_rc: &Rc<rune_kit::Kit>,
     overlays: &mut Vec<El>,
 ) -> El {
+    let k: &rune_kit::Kit = k_rc;
     let mut search_bar = row()
         .key("library-search-scope")
         .gap(4.0)
@@ -291,6 +298,7 @@ pub fn library_view(
         .help(format!("Filter: {}", s.library_filter.label()))
         .on_press(|st: &mut State| {
             st.library_filter = st.library_filter.next();
+            st.show_toast(format!("Filter: {}", st.library_filter.label()));
             st.schedule_save();
         })
         .build(k);
@@ -432,7 +440,28 @@ pub fn library_view(
     let card_cell = card_size.cell_size();
 
     if s.group_series {
-        let groups = out.library.series_groups(&s.search_edit.text, s.sort_asc);
+        let lib_ver = out.library.version();
+        let groups: Rc<[SeriesGroup]> = {
+            let mut cache = s.query_cache.borrow_mut();
+            if cache.series_lib_version != lib_ver
+                || cache.series_query != s.search_edit.text
+                || cache.series_sort_asc != s.sort_asc
+                || cache.series_filter != s.library_filter
+            {
+                let built = out.library.series_groups_filtered(
+                    &s.search_edit.text,
+                    s.sort_asc,
+                    s.library_filter,
+                );
+                cache.series_groups = Rc::from(built);
+                cache.series_lib_version = lib_ver;
+                cache.series_query.clear();
+                cache.series_query.push_str(&s.search_edit.text);
+                cache.series_sort_asc = s.sort_asc;
+                cache.series_filter = s.library_filter;
+            }
+            Rc::clone(&cache.series_groups)
+        };
         if !groups.is_empty() {
             let mut grid = row()
                 .w_full()
@@ -441,7 +470,7 @@ pub fn library_view(
                 .gap(18.0)
                 .wrap()
                 .justify_center();
-            for (g_idx, group) in groups.into_iter().enumerate() {
+            for (g_idx, group) in groups.iter().enumerate() {
                 let vol_count = group.entry_indices.len();
                 let badge = format!("{vol_count} vol");
                 let sub = if vol_count == 1 {
@@ -458,11 +487,6 @@ pub fn library_view(
                 let cover = out.covers.get(&group.cover_path);
                 let name = group.name.clone();
                 let menu_name = group.name.clone();
-                let group_paths: Vec<PathBuf> = group
-                    .entry_indices
-                    .iter()
-                    .filter_map(|&i| out.library.get(i).map(|e| e.path.clone()))
-                    .collect();
                 let card_inner = el()
                     .key(format!("series-card-{g_idx}"))
                     .w(card_w)
@@ -488,15 +512,24 @@ pub fn library_view(
                     .series_menu
                     .as_ref()
                     .and_then(|(p, sn)| (sn == &group.name).then_some(*p));
-                let card = series_group_menu(
-                    format!("series-menu-{g_idx}"),
-                    card_inner,
-                    group.name,
-                    group_paths,
-                    anchor,
-                    k,
-                    overlays,
-                );
+                let card = if anchor.is_some() {
+                    let group_paths: Vec<PathBuf> = group
+                        .entry_indices
+                        .iter()
+                        .filter_map(|&i| out.library.get(i).map(|e| e.path.clone()))
+                        .collect();
+                    series_group_menu(
+                        format!("series-menu-{g_idx}"),
+                        card_inner,
+                        group.name.clone(),
+                        group_paths,
+                        anchor,
+                        k,
+                        overlays,
+                    )
+                } else {
+                    card_inner
+                };
                 grid = grid.child(card);
             }
             return col()
@@ -509,30 +542,29 @@ pub fn library_view(
 
     let (item_count, grid_version) = {
         let lib_ver = out.library.version();
+        let prog_ver = s.progress_version;
+        let sort_uses_ts = matches!(s.sort_by, SortBy::LastRead | SortBy::DateAdded);
         let mut cache = s.query_cache.borrow_mut();
         if cache.lib_version != lib_ver
+            || (sort_uses_ts && cache.progress_version != prog_ver)
             || cache.query != s.search_edit.text
             || cache.sort_by != s.sort_by
             || cache.sort_asc != s.sort_asc
             || cache.filter != s.library_filter
         {
-            let timestamps: HashMap<PathBuf, (u64, u64)> =
-                if matches!(s.sort_by, SortBy::LastRead | SortBy::DateAdded) {
-                    s.progress_meta
-                        .iter()
-                        .map(|(p, m)| (p.clone(), (m.last_read_epoch_secs, m.date_added_epoch_secs)))
-                        .collect()
-                } else {
-                    HashMap::new()
-                };
             cache.indices = out.library.query_sorted(
                 &s.search_edit.text,
                 s.sort_by,
                 s.sort_asc,
                 s.library_filter,
-                &timestamps,
+                |p| {
+                    s.progress_meta
+                        .get(p)
+                        .map_or((0, 0), |m| (m.last_read_epoch_secs, m.date_added_epoch_secs))
+                },
             );
             cache.lib_version = lib_ver;
+            cache.progress_version = prog_ver;
             cache.query.clear();
             cache.query.push_str(&s.search_edit.text);
             cache.sort_by = s.sort_by;
@@ -543,6 +575,7 @@ pub fn library_view(
             cache.indices.len(),
             (
                 lib_ver,
+                if sort_uses_ts { prog_ver } else { 0 },
                 s.search_edit.text.as_str(),
                 cache.sort_by as u8,
                 cache.sort_asc,
@@ -693,7 +726,7 @@ pub fn library_view(
         root = root.child(bar);
     }
 
-    let k_grid = k.clone();
+    let k_grid = Rc::clone(k_rc);
     const GRID_GAP: f32 = 18.0;
     let avail_w = (pane_w - 40.0).max(card_w);
     let cols = (((avail_w + GRID_GAP) / (card_w + GRID_GAP)).floor() as usize).max(1);
@@ -800,17 +833,21 @@ pub fn library_view(
                                 .as_ref()
                                 .and_then(|(p, mp)| (*mp == path).then_some(*p));
                             let mut tile_overlays = Vec::new();
-                            let card = library_item_menu(
-                                format!("lib-card-menu-{idx}"),
-                                card_inner,
-                                &path,
-                                exists,
-                                selected,
-                                st.selected_paths.len(),
-                                anchor,
-                                &k_grid,
-                                &mut tile_overlays,
-                            );
+                            let card = if anchor.is_some() {
+                                library_item_menu(
+                                    format!("lib-card-menu-{idx}"),
+                                    card_inner,
+                                    &path,
+                                    exists,
+                                    selected,
+                                    st.selected_paths.len(),
+                                    anchor,
+                                    &k_grid,
+                                    &mut tile_overlays,
+                                )
+                            } else {
+                                el().w(cw).child(card_inner)
+                            };
                             if tile_overlays.is_empty() {
                                 card
                             } else {
@@ -829,8 +866,7 @@ pub fn series_details_view(
     series_name: &str,
     k: &rune_kit::Kit,
 ) -> El {
-    let groups = out.library.series_groups("", true);
-    let group: Option<SeriesGroup> = groups.into_iter().find(|g| g.name == series_name);
+    let group: Option<SeriesGroup> = out.library.series_group_by_name(series_name);
 
     let back_btn = IconButton::new(&icons::CHEVRON_LEFT)
         .help("Back to Library")
@@ -990,23 +1026,34 @@ pub fn continue_reading_view(s: &State, out: Option<&WorkerOut>, k: &rune_kit::K
         return col().w_full().h_full();
     };
 
-    let mut in_progress: Vec<(u64, usize, &LibraryEntry)> = out
-        .library
-        .entries()
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| e.last_page > 0)
-        .map(|(i, e)| {
-            let ts = s
-                .progress_meta
-                .get(&e.path)
-                .map_or(0, |p| p.last_read_epoch_secs);
-            (ts, i, e)
-        })
-        .collect();
-    in_progress.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let lib_ver = out.library.version();
+    let prog_ver = s.progress_version;
+    let in_progress_indices: Vec<usize> = {
+        let mut cache = s.query_cache.borrow_mut();
+        if cache.continue_lib_version != lib_ver || cache.continue_progress_version != prog_ver {
+            let mut items: Vec<(u64, usize)> = out
+                .library
+                .entries()
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.last_page > 0)
+                .map(|(i, e)| {
+                    let ts = s
+                        .progress_meta
+                        .get(&e.path)
+                        .map_or(0, |p| p.last_read_epoch_secs);
+                    (ts, i)
+                })
+                .collect();
+            items.sort_by_key(|a| std::cmp::Reverse(a.0));
+            cache.continue_indices = items.into_iter().map(|(_, i)| i).collect();
+            cache.continue_lib_version = lib_ver;
+            cache.continue_progress_version = prog_ver;
+        }
+        cache.continue_indices.clone()
+    };
 
-    if in_progress.is_empty() {
+    if in_progress_indices.is_empty() {
         return col()
             .w_full()
             .h_full()
@@ -1028,7 +1075,10 @@ pub fn continue_reading_view(s: &State, out: Option<&WorkerOut>, k: &rune_kit::K
     let card_size = s.card_size;
     let card_w = card_size.width();
     let mut grid = row().w_full().px(20.0).py(16.0).gap(18.0).wrap();
-    for (_, idx, entry) in in_progress {
+    for idx in in_progress_indices {
+        let Some(entry) = out.library.get(idx) else {
+            continue;
+        };
         let exists = !out.missing_paths.contains(&entry.path);
         let completed = entry.page_count > 0 && entry.last_page + 1 >= entry.page_count;
         let sub = if !exists {

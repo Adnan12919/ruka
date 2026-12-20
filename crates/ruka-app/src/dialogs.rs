@@ -9,16 +9,17 @@ use ruka_core::reader::{FitMode, ReadingDirection};
 use ruka_core::themes::{BUILTIN_THEMES, BuiltinTheme, ReaderBackdrop, themes_toml_path};
 use ruka_ui::icons;
 use ruka_ui::primitives::{apply_frost, apply_surface_material, scroll_view, scroll_x_strip};
-use ruka_ui::theme::{CardRounding, surface_alpha};
-use rune::{Color, El, FileDialogOptions, ScrollSpec, SystemMaterial, Tx, col, el, icon, row, text};
+use ruka_ui::theme::{CardRounding, is_color_dark};
+use rune::Color;
+use rune::{El, FileDialogOptions, ScrollSpec, SystemMaterial, Tx, col, el, icon, row, text};
 use rune_kit::shell::{Sidebar, SidebarRow, SidebarSection, SidebarToggle, SplitView, Toolbar};
 use rune_kit::{
-    Badge, Button, ButtonSkin, ButtonVariant, CopyButton, Dialog, Divider, IconButton, Keybind,
-    Progress, SegmentedControl, Switch, TextInput,
+    Badge, Button, ButtonSkin, ButtonVariant, CopyButton, DescriptionList, Dialog, Divider,
+    IconButton, Keybind, Progress, SegmentedControl, Switch, TextInput,
 };
 
 use crate::desktop::{install_desktop_entry, install_desktop_icon};
-use crate::state::{ConfirmAction, SettingsTab, State, WorkerOut};
+use crate::state::{CachedKits, ConfirmAction, SettingsTab, State, WorkerOut};
 
 /// Grouped preference card in Apple System Settings / GNOME Adwaita style.
 pub fn pref_group(title: &str, rows: Vec<El>, k: &rune_kit::Kit) -> El {
@@ -83,33 +84,6 @@ pub fn pref_row(title: &str, subtitle: Option<&str>, control: El, k: &rune_kit::
     pref_row_icon(None, title, subtitle, control, k)
 }
 
-/// Return a frosted-glass copy of `k` for secondary surfaces (Settings, dialogs, modals, drawers)
-/// using the canonical `surface_alpha` hierarchy when transparency/blur is enabled, or solid
-/// surfaces when reduced transparency is active.
-/// IMPORTANT: leave `layer_02`/`layer_03` untouched because `Kit::neutral` defines them as
-/// low-alpha overlay tints (`control_track`/`control_off`); forcing them to `alpha(1.0)` turns
-/// Light-mode cards solid dark and Dark-mode cards solid white!
-fn glass_modal_kit(k: &rune_kit::Kit) -> rune_kit::Kit {
-    let mut out = k.clone();
-    if k.metrics.popup_backdrop.is_some() {
-        let dark = k.c.bg_base.r < 0.5 && k.c.bg_base.g < 0.5 && k.c.bg_base.b < 0.5;
-        let a = surface_alpha(dark);
-        let float_base = out.c.layer_01;
-        out.c.bg_deep = out.c.bg_deep.alpha(a.sidebar);
-        out.c.bg_base = out.c.bg_base.alpha(a.content);
-        out.c.page = out.c.page.alpha(a.content);
-        out.c.layer_01 = out.c.layer_01.alpha(a.modal);
-        out.c.surface_float = float_base.alpha(a.float);
-    } else {
-        out.c.bg_base = out.c.bg_base.alpha(1.0);
-        out.c.bg_deep = out.c.bg_deep.alpha(1.0);
-        out.c.page = out.c.page.alpha(1.0);
-        out.c.layer_01 = out.c.layer_01.alpha(1.0);
-        out.c.surface_float = out.c.layer_01;
-    }
-    out
-}
-
 fn danger_button_skin(k: &rune_kit::Kit) -> ButtonSkin {
     ButtonSkin {
         fill: k.c.danger.bg,
@@ -142,26 +116,13 @@ fn theme_preset_card(
     preset: &'static BuiltinTheme,
     is_dark: bool,
     selected: bool,
+    neutral_kit: &rune_kit::Kit,
     k: &rune_kit::Kit,
 ) -> El {
     let variant = preset.variant(is_dark);
-    let bg = swatch_color(
-        variant.bg_base,
-        if is_dark {
-            Color::srgba_u8(0x18, 0x18, 0x1b, 0xff)
-        } else {
-            Color::srgba_u8(0xf4, 0xf4, 0xf5, 0xff)
-        },
-    );
-    let surface = swatch_color(
-        variant.layer_02,
-        if is_dark {
-            Color::srgba_u8(0x27, 0x27, 0x2a, 0xff)
-        } else {
-            Color::srgba_u8(0xe4, 0xe4, 0xe7, 0xff)
-        },
-    );
-    let accent = swatch_color(variant.accent, k.c.bg_accent);
+    let bg = swatch_color(variant.bg_base, neutral_kit.c.bg_base);
+    let surface = swatch_color(variant.layer_02, neutral_kit.c.layer_01);
+    let accent = swatch_color(variant.accent, neutral_kit.c.bg_accent);
     let border_color = if selected {
         k.c.border_focus
     } else {
@@ -306,7 +267,12 @@ fn reveal_button(path: std::path::PathBuf, help: &str, k: &rune_kit::Kit) -> El 
         .build(k)
 }
 
-fn settings_pane_content(s: &State, out: Option<&WorkerOut>, k: &rune_kit::Kit) -> El {
+fn settings_pane_content(
+    s: &State,
+    out: Option<&WorkerOut>,
+    k: &rune_kit::Kit,
+    neutral_kit: &rune_kit::Kit,
+) -> El {
     let vim_on = s.input_mode == InputMode::Vim;
     let heading = col()
         .w_full()
@@ -346,9 +312,7 @@ fn settings_pane_content(s: &State, out: Option<&WorkerOut>, k: &rune_kit::Kit) 
             .build(k);
 
             let is_dark = matches!(s.theme_mode, ThemeMode::Dark)
-                || (matches!(s.theme_mode, ThemeMode::System)
-                    && (0.299 * k.c.bg_base.r + 0.587 * k.c.bg_base.g + 0.114 * k.c.bg_base.b)
-                        < 0.5);
+                || (matches!(s.theme_mode, ThemeMode::System) && is_color_dark(k.c.bg_base));
             let preset_grid = scroll_x_strip(
                 "settings-theme-strip",
                 20.0,
@@ -356,7 +320,13 @@ fn settings_pane_content(s: &State, out: Option<&WorkerOut>, k: &rune_kit::Kit) 
                     row().gap(8.0).px(14.0).py(12.0),
                     |acc, preset| {
                         let selected = s.custom_theme.is_none() && s.builtin_theme == preset.id;
-                        acc.child(theme_preset_card(preset, is_dark, selected, k))
+                        acc.child(theme_preset_card(
+                            preset,
+                            is_dark,
+                            selected,
+                            neutral_kit,
+                            k,
+                        ))
                     },
                 ),
                 k,
@@ -559,16 +529,12 @@ fn settings_pane_content(s: &State, out: Option<&WorkerOut>, k: &rune_kit::Kit) 
                     .fit()
                     .label("Reading Direction")
                     .on_pick(|st: &mut State, idx, _| {
-                        st.direction = match idx {
+                        let dir = match idx {
                             1 => ReadingDirection::LeftToRight,
                             2 => ReadingDirection::VerticalScroll,
                             _ => ReadingDirection::RightToLeft,
                         };
-                        if st.direction != ReadingDirection::VerticalScroll {
-                            st.prev_non_webtoon_dir = st.direction;
-                        }
-                        st.show_toast(st.direction.label());
-                        st.schedule_save();
+                        st.set_direction(dir);
                     })
                     .build(k);
 
@@ -668,9 +634,10 @@ fn settings_pane_content(s: &State, out: Option<&WorkerOut>, k: &rune_kit::Kit) 
                 .child(
                     IconButton::new(&icons::REFRESH)
                         .help("Reset Saved Zoom to 100%")
-                        .disabled((s.zoom_level - 1.0).abs() < 0.01)
+                        .disabled((s.zoom_level - 1.0).abs() < 0.01 && (s.webtoon_zoom - 1.0).abs() < 0.01)
                         .on_press(|st: &mut State, tx: &mut Tx| {
                             st.zoom_level = 1.0;
+                            st.webtoon_zoom = 1.0;
                             st.pending_zoom_restore = None;
                             st.zoom_pan.fit(tx);
                             st.show_toast("Zoom reset to 100%");
@@ -1246,13 +1213,13 @@ pub fn settings_modal(
     out: Option<&WorkerOut>,
     viewport: [f32; 2],
     reduced_motion: bool,
-    k: &rune_kit::Kit,
+    kits: &CachedKits,
     overlays: &mut Vec<El>,
 ) {
     if !s.settings_open {
         return;
     }
-    let ks = glass_modal_kit(k);
+    let ks: &rune_kit::Kit = &kits.glass;
     let dialog_w = (viewport[0] - 48.0).clamp(520.0, 1080.0);
     let dialog_h = (viewport[1] - 48.0).clamp(400.0, 740.0);
 
@@ -1318,7 +1285,7 @@ pub fn settings_modal(
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
-        .child(settings_pane_content(s, out, &ks));
+        .child(settings_pane_content(s, out, ks, &kits.neutral));
 
     let split = SplitView::new(main_pane)
         .background(Some(ks.c.bg_deep))
@@ -1362,11 +1329,8 @@ pub fn settings_modal(
         SystemMaterial::Popover,
     );
 
-    // Clear the outer Dialog wrapper fill so `SplitView`'s sidebar (`bg_deep`) and main pane
-    // (`bg_base`) paint directly over compositor blur without a 3rd stacked background layer.
-    let mut dialog_kit = ks.clone();
-    dialog_kit.c.layer_01 = Color::TRANSPARENT;
-
+    // Reuse the cached transparent-wrapper Dialog kit so `SplitView`'s sidebar and main pane
+    // paint directly over compositor blur without a 3rd stacked background layer or deep clone.
     Dialog::new("settings-modal", "Preferences")
         .open(true)
         .modal(true)
@@ -1378,7 +1342,7 @@ pub fn settings_modal(
         .height(dialog_h)
         .on_close(|st: &mut State| st.settings_open = false)
         .child(clipped_shell)
-        .build(&dialog_kit, overlays);
+        .build(&kits.dialog, overlays);
 }
 
 /// Help / shortcut cheat sheet driven directly from `ruka_core::input::KEYBINDINGS`.
@@ -1407,7 +1371,6 @@ pub fn help_modal(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
         .py(16.0)
         .child(pref_group("Shortcuts", rows, k));
 
-    let k = &glass_modal_kit(k);
     Dialog::new("help-dialog", "Keyboard Shortcuts")
         .open(true)
         .width(520.0)
@@ -1437,7 +1400,6 @@ pub fn details_modal(
     let Some(entry) = out.library.get_by_path(path) else {
         return;
     };
-    let k = &glass_modal_kit(k);
     let exists = !out.missing_paths.contains(path);
     let open_path = path.to_path_buf();
     let restart_path = path.to_path_buf();
@@ -1616,112 +1578,50 @@ pub fn properties_modal(
     } else {
         format!("{} (at p.{})", entry.page_count, entry.last_page + 1)
     };
-    let mut rows = vec![
-        pref_row(
-            "Title",
-            None,
-            text(&entry.title).font(k.ty.small_medium).color(k.c.text_base),
-            k,
-        ),
-        pref_row(
-            "Pages",
-            None,
-            text(page_summary)
-                .font(k.ty.small_medium)
-                .color(k.c.text_base),
-            k,
-        ),
-    ];
+    let mut dl = DescriptionList::new()
+        .label("ComicInfo and file properties")
+        .dividers(true)
+        .item("Title", &entry.title)
+        .item("Pages", page_summary);
     if let Some(series) = entry.series.as_deref() {
-        rows.push(pref_row(
-            "Series",
-            None,
-            text(series).font(k.ty.small_medium).color(k.c.text_base),
-            k,
-        ));
+        dl = dl.item("Series", series);
     }
     if let Some(num) = entry.meta.number.as_deref() {
-        rows.push(pref_row(
-            "Number",
-            None,
-            text(num).font(k.ty.small_medium).color(k.c.text_base),
-            k,
-        ));
+        dl = dl.item("Number", num);
     }
     if let Some(writer) = entry.meta.writer.as_deref() {
-        rows.push(pref_row(
-            "Writer",
-            None,
-            text(writer).font(k.ty.small_medium).color(k.c.text_base),
-            k,
-        ));
+        dl = dl.item("Writer", writer);
     }
     if let Some(penciller) = entry.meta.penciller.as_deref() {
-        rows.push(pref_row(
-            "Penciller",
-            None,
-            text(penciller).font(k.ty.small_medium).color(k.c.text_base),
-            k,
-        ));
+        dl = dl.item("Penciller", penciller);
     }
     if let Some(publisher) = entry.meta.publisher.as_deref() {
-        rows.push(pref_row(
-            "Publisher",
-            None,
-            text(publisher).font(k.ty.small_medium).color(k.c.text_base),
-            k,
-        ));
+        dl = dl.item("Publisher", publisher);
     }
     if let Some(year) = entry.meta.year {
-        rows.push(pref_row(
-            "Year",
-            None,
-            text(format!("{year}"))
-                .font(k.ty.small_medium)
-                .color(k.c.text_base),
-            k,
-        ));
+        dl = dl.item("Year", format!("{year}"));
     }
     if let Some(genre) = entry.meta.genre.as_deref() {
-        rows.push(pref_row(
-            "Genre",
-            None,
-            text(genre).font(k.ty.small_medium).color(k.c.text_base),
-            k,
-        ));
+        dl = dl.item("Genre", genre);
     }
     if s.series_overrides_by_path.contains_key(path) {
-        rows.push(pref_row(
-            "Series Source",
-            None,
-            Badge::new("Custom Override").build(k),
-            k,
-        ));
+        dl = dl.item_el("Series Source", Badge::new("Custom Override").build(k));
     }
     if let Some(prog) = s.progress_meta.get(path) {
-        rows.push(pref_row(
-            "Date Added",
-            None,
-            text(format_utc_timestamp(prog.date_added_epoch_secs))
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted),
-            k,
-        ));
-        rows.push(pref_row(
-            "Last Read",
-            None,
-            text(format_utc_timestamp(prog.last_read_epoch_secs))
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted),
-            k,
-        ));
+        dl = dl
+            .item("Date Added", format_utc_timestamp(prog.date_added_epoch_secs))
+            .item("Last Read", format_utc_timestamp(prog.last_read_epoch_secs));
     }
     let mut body_col = col()
         .w_full()
         .px(16.0)
         .py(16.0)
         .gap(12.0)
-        .child(pref_group("ComicInfo & File", rows, k));
+        .child(pref_group(
+            "ComicInfo & File",
+            vec![col().w_full().px(14.0).py(12.0).child(dl.build(k))],
+            k,
+        ));
     if let Some(summary) = entry.meta.summary.as_deref() {
         body_col = body_col.child(pref_group(
             "Summary",
@@ -1746,7 +1646,6 @@ pub fn properties_modal(
         k,
     ));
 
-    let k = &glass_modal_kit(k);
     Dialog::new("properties-dialog", "Properties")
         .open(true)
         .width(500.0)
@@ -1814,7 +1713,6 @@ pub fn bookmarks_drawer_modal(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<E
             )
     };
 
-    let k = &glass_modal_kit(k);
     Dialog::new("bookmarks-drawer", "Bookmarks")
         .open(true)
         .width(420.0)
@@ -1902,7 +1800,6 @@ pub fn series_dialog_modal(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>)
                 ),
         );
 
-    let k = &glass_modal_kit(k);
     Dialog::new("series-dialog", title)
         .open(true)
         .width(420.0)
@@ -1920,7 +1817,6 @@ pub fn confirm_modal(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
     let Some(action) = s.confirm_action.clone() else {
         return;
     };
-    let k = &glass_modal_kit(k);
     let (title, body, confirm_label, is_danger): (String, String, &'static str, bool) =
         match &action {
             ConfirmAction::ResetProgress => (

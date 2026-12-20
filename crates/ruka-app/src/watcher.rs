@@ -36,6 +36,7 @@ impl FsWatcherService {
         waker: Waker,
     ) -> Option<Self> {
         let watched_theme = std::fs::canonicalize(&themes_file).unwrap_or_else(|_| themes_file.clone());
+        let watched_theme_name = watched_theme.file_name().map(std::ffi::OsStr::to_os_string);
         let mut watcher = Watcher::new(move |res| {
             let Ok(ev) = res else { return };
             let mut changed_cbz = Vec::new();
@@ -43,10 +44,13 @@ impl FsWatcherService {
             let mut theme_touched = false;
 
             for path in ev.paths {
-                let canon_path = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-                if canon_path == watched_theme {
-                    theme_touched = true;
-                    continue;
+                // Fast path: skip `fs::canonicalize()` syscall for unrelated files in watched trees.
+                if watched_theme_name.as_deref() == path.file_name() {
+                    let canon_path = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                    if canon_path == watched_theme {
+                        theme_touched = true;
+                        continue;
+                    }
                 }
                 if is_cbz_path(&path) {
                     match ev.kind {
