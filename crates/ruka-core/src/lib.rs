@@ -9,6 +9,8 @@ pub mod cover_cache;
 pub mod image_format;
 pub mod input;
 pub mod library;
+pub mod memory;
 pub mod persistence;
 pub mod reader;
 pub mod remote;
+pub mod themes;

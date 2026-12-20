@@ -9,6 +9,7 @@ ruka-core = { path = "../ruka-core" }
 ruka-ui = { path = "../ruka-ui" }
 rune.workspace = true
 rune-kit.workspace = true
+rune-fs-watch.workspace = true
 
 [dev-dependencies]
 zip.workspace = true

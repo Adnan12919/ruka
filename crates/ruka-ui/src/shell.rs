@@ -1,13 +1,14 @@
 //! Responsive application shell built directly on `rune_kit::shell`
 //! (`SplitView`, `Sidebar`, `SidebarSection`, `SidebarRow`, `SidebarToggle`, `Toolbar`, `PaneState`).
 
-use rune::{BackdropBlur, El, SystemMaterial};
+use rune::{El, SystemMaterial};
 use rune_kit::Kit;
 use rune_kit::shell::{
     PaneState, Sidebar, SidebarRow, SidebarSection, SidebarToggle, SplitView, Toolbar,
 };
 
 use crate::icons;
+use crate::primitives::apply_surface_material;
 
 /// Breakpoint below which the sidebar auto-collapses and opens full-width.
 pub const COMPACT_BREAKPOINT: f32 = 720.0;
@@ -87,11 +88,13 @@ impl ShellState {
 }
 
 /// Build the unified responsive shell using `rune_kit::shell::SplitView` and `Sidebar`.
+#[allow(clippy::too_many_arguments)]
 pub fn build_shell<S: 'static>(
     state: &ShellState,
     access: impl for<'a> Fn(&'a mut S) -> &'a mut ShellState + Clone + 'static,
     on_open_settings: impl Fn(&mut S) + Clone + 'static,
     settings_open: bool,
+    reduced_motion: bool,
     toolbar: Toolbar,
     titlebar_inset: f32,
     main: El,
@@ -126,18 +129,17 @@ pub fn build_shell<S: 'static>(
             .build(k),
     );
 
-    let mut sidebar_el = Sidebar::new()
+    // Let `SplitView` paint `k.c.bg_deep` once behind the entire shell (including both the
+    // sidebar header band and sidebar body), and attach a single compositor blur region
+    // (`ext_background_effect_v1`) to the outer shell so the top header, toolbar, sidebar,
+    // and main pane are all smoothly blurred with zero unblurred strips or seams.
+    let sidebar_el = Sidebar::new()
         .section(section)
         .section(prefs_section)
-        .build(k)
-        .system_material(SystemMaterial::Sidebar);
-    if state.compact && k.metrics.popup_backdrop.is_some() {
-        sidebar_el = sidebar_el.backdrop_blur(BackdropBlur::new(16.0).saturate(1.3));
-    }
+        .build(k);
 
-    let toolbar = toolbar.material(SystemMaterial::Popover);
-
-    SplitView::new(main)
+    let split = SplitView::new(main)
+        .background(Some(k.c.bg_deep))
         .sidebar(
             &state.sidebar,
             move |s: &mut S| &mut access(s).sidebar,
@@ -145,8 +147,11 @@ pub fn build_shell<S: 'static>(
         )
         .toolbar(toolbar)
         .titlebar_inset(titlebar_inset)
+        .reduced_motion(reduced_motion)
         .sidebar_toggle(SidebarToggle::new().in_header())
-        .build(k)
+        .build(k);
+
+    apply_surface_material(split, k, SystemMaterial::Sidebar)
 }
 
 #[cfg(test)]

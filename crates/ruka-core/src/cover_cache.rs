@@ -3,11 +3,13 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use crate::persistence::data_dir;
 
 const MAX_CACHED_COVER_BYTES: usize = 16 * 1024 * 1024;
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Default directory for cached cover image bytes.
 pub fn cover_cache_dir() -> PathBuf {
@@ -23,6 +25,18 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Compute a deterministic cache path from already-known `(len, mtime_nanos)` without an extra `stat()`.
+pub fn cover_cache_path_with_meta(
+    cache_dir: &Path,
+    archive_path: &Path,
+    len: u64,
+    mtime_nanos: u128,
+) -> PathBuf {
+    let key_input = format!("{}|{}|{}", archive_path.to_string_lossy(), len, mtime_nanos);
+    let hash = fnv1a_64(key_input.as_bytes());
+    cache_dir.join(format!("{hash:016x}.cover"))
+}
+
 /// Compute a deterministic cache path for `archive_path` incorporating size and mtime.
 pub fn cover_cache_path(cache_dir: &Path, archive_path: &Path) -> Option<PathBuf> {
     let meta = fs::metadata(archive_path).ok()?;
@@ -31,14 +45,12 @@ pub fn cover_cache_path(cache_dir: &Path, archive_path: &Path) -> Option<PathBuf
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_nanos());
-    let key_input = format!(
-        "{}|{}|{}",
-        archive_path.to_string_lossy(),
+    Some(cover_cache_path_with_meta(
+        cache_dir,
+        archive_path,
         meta.len(),
-        mtime
-    );
-    let hash = fnv1a_64(key_input.as_bytes());
-    Some(cache_dir.join(format!("{hash:016x}.cover")))
+        mtime,
+    ))
 }
 
 /// Read cached cover bytes for `archive_path` if present and within size budget.
@@ -57,10 +69,12 @@ pub fn write_cached_cover(cache_dir: &Path, archive_path: &Path, bytes: &[u8]) -
         return Ok(());
     };
     fs::create_dir_all(cache_dir)?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = cache_dir.join(format!(
-        "{}.tmp.{}",
+        "{}.tmp.{}.{}",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("cover"),
-        std::process::id()
+        std::process::id(),
+        seq
     ));
     fs::write(&tmp, bytes)?;
     fs::rename(tmp, path)?;

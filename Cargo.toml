@@ -12,19 +12,14 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "e7e8ce7a702fb92d5d4ea965c1d538cbf5e6c0fc", features = ["avif", "jxl", "native-file-dialog"] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "e7e8ce7a702fb92d5d4ea965c1d538cbf5e6c0fc", features = ["zoom-pan"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "2ce0f68c6c52c4e37d70489b030d0d0f74b4067d", features = ["avif", "jxl", "native-file-dialog", "windows-system-material"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "2ce0f68c6c52c4e37d70489b030d0d0f74b4067d", features = ["zoom-pan"] }
+rune-toml = { git = "https://github.com/anomalyco/rune", rev = "2ce0f68c6c52c4e37d70489b030d0d0f74b4067d" }
+rune-fs-watch = { git = "https://github.com/anomalyco/rune", rev = "2ce0f68c6c52c4e37d70489b030d0d0f74b4067d" }
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-
-[patch.crates-io]
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "e7e8ce7a702fb92d5d4ea965c1d538cbf5e6c0fc" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "e7e8ce7a702fb92d5d4ea965c1d538cbf5e6c0fc" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "e7e8ce7a702fb92d5d4ea965c1d538cbf5e6c0fc" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "e7e8ce7a702fb92d5d4ea965c1d538cbf5e6c0fc" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "e7e8ce7a702fb92d5d4ea965c1d538cbf5e6c0fc" }
 
 [profile.dev]
 debug = "line-tables-only"

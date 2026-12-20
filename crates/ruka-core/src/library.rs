@@ -68,6 +68,82 @@ impl LibraryFilter {
     }
 }
 
+/// Library cover card display size in DPI-aware logical points.
+/// Aspect ratio follows standard manga tankōbon proportions (~`1 : 1.43`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CardSize {
+    Compact,
+    Medium,
+    #[default]
+    Large,
+    ExtraLarge,
+}
+
+impl CardSize {
+    pub const ALL: [Self; 4] = [Self::Compact, Self::Medium, Self::Large, Self::ExtraLarge];
+    pub const LABELS: [&'static str; 4] = ["Compact", "Medium", "Large", "XL"];
+    /// Logical vertical height reserved below the cover art for title and caption.
+    pub const META_HEIGHT: f32 = 74.0;
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Compact => Self::Medium,
+            Self::Medium => Self::Large,
+            Self::Large => Self::ExtraLarge,
+            Self::ExtraLarge => Self::Compact,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Medium => "Medium",
+            Self::Large => "Large",
+            Self::ExtraLarge => "Extra Large",
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Compact => 0,
+            Self::Medium => 1,
+            Self::Large => 2,
+            Self::ExtraLarge => 3,
+        }
+    }
+
+    pub const fn from_index(index: usize) -> Self {
+        match index {
+            0 => Self::Compact,
+            1 => Self::Medium,
+            3 => Self::ExtraLarge,
+            _ => Self::Large,
+        }
+    }
+
+    pub const fn width(self) -> f32 {
+        match self {
+            Self::Compact => 160.0,
+            Self::Medium => 200.0,
+            Self::Large => 240.0,
+            Self::ExtraLarge => 288.0,
+        }
+    }
+
+    pub const fn cover_height(self) -> f32 {
+        match self {
+            Self::Compact => 229.0,
+            Self::Medium => 286.0,
+            Self::Large => 343.0,
+            Self::ExtraLarge => 411.0,
+        }
+    }
+
+    pub const fn cell_size(self) -> (f32, f32) {
+        (self.width(), self.cover_height() + Self::META_HEIGHT)
+    }
+}
+
 /// Rich metadata extracted from `ComicInfo.xml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -108,10 +184,12 @@ impl Default for LibraryEntry {
     }
 }
 
-/// O(1)-indexed local library store.
+/// O(1)-indexed local library store with precomputed lowercase search keys.
 #[derive(Debug, Default, Clone)]
 pub struct LibraryIndex {
     entries: Vec<LibraryEntry>,
+    /// Parallel lowercase `(title, series)` keys for zero-allocation filtering/grouping.
+    search_keys: Vec<(String, Option<String>)>,
     by_path: HashMap<PathBuf, usize>,
     version: u64,
 }
@@ -137,6 +215,7 @@ impl LibraryIndex {
     pub fn from_entries(entries: Vec<LibraryEntry>) -> Self {
         let mut out = Self {
             entries: Vec::with_capacity(entries.len()),
+            search_keys: Vec::with_capacity(entries.len()),
             by_path: HashMap::with_capacity(entries.len()),
             version: 0,
         };
@@ -157,17 +236,23 @@ impl LibraryIndex {
     /// Insert or update an entry in O(1) amortized time.
     pub fn upsert(&mut self, entry: LibraryEntry) -> usize {
         self.version = self.version.wrapping_add(1);
+        let key = (
+            entry.title.to_ascii_lowercase(),
+            entry.series.as_deref().map(str::to_ascii_lowercase),
+        );
         if let Some(&idx) = self.by_path.get(&entry.path) {
             let preserved_page = self.entries[idx].last_page.min(entry.page_count.saturating_sub(1));
             self.entries[idx] = LibraryEntry {
                 last_page: entry.last_page.max(preserved_page),
                 ..entry
             };
+            self.search_keys[idx] = key;
             idx
         } else {
             let idx = self.entries.len();
             self.by_path.insert(entry.path.clone(), idx);
             self.entries.push(entry);
+            self.search_keys.push(key);
             idx
         }
     }
@@ -184,16 +269,16 @@ impl LibraryIndex {
         }
     }
 
-    /// Remove an entry by path in O(N) and rebuild index map.
+    /// Remove an entry by path in O(1) amortized time using `swap_remove`.
     pub fn remove_by_path(&mut self, path: &Path) -> bool {
-        let Some(&idx) = self.by_path.get(path) else {
+        let Some(idx) = self.by_path.remove(path) else {
             return false;
         };
         self.version = self.version.wrapping_add(1);
-        self.entries.remove(idx);
-        self.by_path.clear();
-        for (i, e) in self.entries.iter().enumerate() {
-            self.by_path.insert(e.path.clone(), i);
+        self.entries.swap_remove(idx);
+        self.search_keys.swap_remove(idx);
+        if let Some(moved) = self.entries.get(idx) {
+            self.by_path.insert(moved.path.clone(), idx);
         }
         true
     }
@@ -232,10 +317,8 @@ impl LibraryIndex {
                 if q.is_empty() {
                     return true;
                 }
-                e.title.to_ascii_lowercase().contains(&q)
-                    || e.series
-                        .as_deref()
-                        .is_some_and(|s| s.to_ascii_lowercase().contains(&q))
+                let (ref title_l, ref series_l) = self.search_keys[i];
+                title_l.contains(&q) || series_l.as_deref().is_some_and(|s| s.contains(&q))
             })
             .collect();
 
@@ -255,13 +338,16 @@ impl LibraryIndex {
                     ta.cmp(&tb).then_with(|| natural_cmp(&ea.title, &eb.title))
                 }
                 SortBy::Progress => {
-                    let pa = ((ea.last_page + 1) * 10_000)
-                        .checked_div(ea.page_count)
-                        .unwrap_or(0);
-                    let pb = ((eb.last_page + 1) * 10_000)
-                        .checked_div(eb.page_count)
-                        .unwrap_or(0);
-                    pa.cmp(&pb).then_with(|| natural_cmp(&ea.title, &eb.title))
+                    let progress_bp = |e: &LibraryEntry| -> usize {
+                        if e.last_page == 0 || e.page_count == 0 {
+                            0
+                        } else {
+                            ((e.last_page + 1).min(e.page_count) * 10_000) / e.page_count
+                        }
+                    };
+                    progress_bp(ea)
+                        .cmp(&progress_bp(eb))
+                        .then_with(|| natural_cmp(&ea.title, &eb.title))
                 }
             };
             if ascending { ord } else { ord.reverse() }
@@ -306,39 +392,54 @@ impl LibraryIndex {
         Some(peers[target_idx].path.clone())
     }
 
-    /// Group library entries by `series` (or parent directory name) in O(N log N).
+    /// Update the series assignment for a volume in O(1).
+    pub fn set_series(&mut self, path: &Path, series: Option<String>) {
+        if let Some(&idx) = self.by_path.get(path) {
+            self.search_keys[idx].1 = series.as_deref().map(str::to_ascii_lowercase);
+            self.entries[idx].series = series;
+            self.version = self.version.wrapping_add(1);
+        }
+    }
+
+    /// Group library entries by `series` (case-insensitive) or parent directory name in O(N log N).
     pub fn series_groups(&self, query: &str, ascending: bool) -> Vec<SeriesGroup> {
         let q = query.trim().to_ascii_lowercase();
-        let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_key: HashMap<String, (String, Vec<usize>)> = HashMap::new();
 
         for (idx, entry) in self.entries.iter().enumerate() {
-            let group_name = entry
+            let group_ref = entry
                 .series
                 .as_deref()
                 .filter(|s| !s.is_empty())
-                .map(str::to_owned)
                 .or_else(|| {
                     entry
                         .path
                         .parent()
                         .and_then(|p| p.file_name())
                         .and_then(|n| n.to_str())
-                        .map(str::to_owned)
                 })
-                .unwrap_or_else(|| entry.title.clone());
+                .unwrap_or(entry.title.as_str());
 
-            if !q.is_empty() {
-                let matches = group_name.to_ascii_lowercase().contains(&q)
-                    || entry.title.to_ascii_lowercase().contains(&q);
-                if !matches {
-                    continue;
-                }
+            let (ref title_l, ref series_l) = self.search_keys[idx];
+            let key: std::borrow::Cow<'_, str> = if let Some(sl) = series_l.as_deref()
+                && entry.series.as_deref().is_some_and(|s| !s.is_empty())
+            {
+                std::borrow::Cow::Borrowed(sl)
+            } else {
+                std::borrow::Cow::Owned(group_ref.to_ascii_lowercase())
+            };
+            if !q.is_empty() && !key.contains(&q) && !title_l.contains(&q) {
+                continue;
             }
-            by_name.entry(group_name).or_default().push(idx);
+            if let Some((_, indices)) = by_key.get_mut(key.as_ref()) {
+                indices.push(idx);
+            } else {
+                by_key.insert(key.into_owned(), (group_ref.to_owned(), vec![idx]));
+            }
         }
 
-        let mut groups: Vec<SeriesGroup> = by_name
-            .into_iter()
+        let mut groups: Vec<SeriesGroup> = by_key
+            .into_values()
             .map(|(name, mut entry_indices)| {
                 entry_indices.sort_by(|&a, &b| {
                     let ea = &self.entries[a];
@@ -389,32 +490,56 @@ pub struct SeriesGroup {
 }
 
 /// Iteratively scan `root` for `.cbz` files in O(N), following symlinks safely with cycle detection.
+/// Uses `(dev, ino)` on Unix to avoid calling `fs::canonicalize()` on every directory.
 pub fn scan_cbz_folder(root: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
-    let mut visited = HashSet::new();
+    #[cfg(unix)]
+    let mut visited: HashSet<(u64, u64)> = HashSet::new();
+    #[cfg(not(unix))]
+    let mut visited: HashSet<PathBuf> = HashSet::new();
     let mut stack = vec![root.to_path_buf()];
 
     while let Some(dir) = stack.pop() {
-        let Ok(canon) = fs::canonicalize(&dir) else {
-            continue;
-        };
-        if !visited.insert(canon) {
-            continue;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(meta) = fs::metadata(&dir) else {
+                continue;
+            };
+            if !visited.insert((meta.dev(), meta.ino())) {
+                continue;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let Ok(canon) = fs::canonicalize(&dir) else {
+                continue;
+            };
+            if !visited.insert(canon) {
+                continue;
+            }
         }
         let Ok(read_dir) = fs::read_dir(&dir) else {
             continue;
         };
         for entry in read_dir.flatten() {
             let path = entry.path();
-            if path.is_dir() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let is_dir = ft.is_dir() || (ft.is_symlink() && path.is_dir());
+            if is_dir {
                 stack.push(path);
-            } else if path.is_file()
-                && path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("cbz"))
-            {
-                found.push(path);
+            } else {
+                let is_file = ft.is_file() || (ft.is_symlink() && path.is_file());
+                if is_file
+                    && path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("cbz"))
+                {
+                    found.push(path);
+                }
             }
         }
     }
@@ -429,18 +554,19 @@ pub fn parse_comic_info(xml: &str) -> (Option<String>, Option<String>) {
     (meta.title, meta.series)
 }
 
-/// Extract rich comic metadata from `ComicInfo.xml` in O(N).
+/// Extract rich comic metadata from `ComicInfo.xml` in O(N), lowercasing the XML once.
 pub fn parse_comic_info_metadata(xml: &str) -> ComicMetadata {
+    let lower = xml.to_ascii_lowercase();
     ComicMetadata {
-        title: extract_tag(xml, "Title"),
-        series: extract_tag(xml, "Series"),
-        number: extract_tag(xml, "Number"),
-        summary: extract_tag(xml, "Summary"),
-        writer: extract_tag(xml, "Writer"),
-        penciller: extract_tag(xml, "Penciller"),
-        publisher: extract_tag(xml, "Publisher"),
-        genre: extract_tag(xml, "Genre"),
-        year: extract_tag(xml, "Year").and_then(|y| y.parse::<u32>().ok()),
+        title: extract_tag(xml, &lower, "title"),
+        series: extract_tag(xml, &lower, "series"),
+        number: extract_tag(xml, &lower, "number"),
+        summary: extract_tag(xml, &lower, "summary"),
+        writer: extract_tag(xml, &lower, "writer"),
+        penciller: extract_tag(xml, &lower, "penciller"),
+        publisher: extract_tag(xml, &lower, "publisher"),
+        genre: extract_tag(xml, &lower, "genre"),
+        year: extract_tag(xml, &lower, "year").and_then(|y| y.parse::<u32>().ok()),
     }
 }
 
@@ -455,13 +581,75 @@ fn decode_xml_entities(s: &str) -> String {
         .replace("&apos;", "'")
 }
 
-fn extract_tag(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)? + start;
-    let val = xml[start..end].trim();
-    (!val.is_empty()).then(|| decode_xml_entities(val))
+fn extract_tag(xml: &str, lower: &str, tag_lower: &str) -> Option<String> {
+    let open_prefix = format!("<{tag_lower}");
+    let close = format!("</{tag_lower}>");
+
+    let mut search_from = 0;
+    while let Some(rel) = lower[search_from..].find(&open_prefix) {
+        let pos = search_from + rel;
+        let after_name = pos + open_prefix.len();
+        let next_byte = xml.as_bytes().get(after_name).copied()?;
+        // Ensure exact tag name match (followed by '>' or whitespace/attributes).
+        if !matches!(next_byte, b'>' | b' ' | b'\t' | b'\r' | b'\n') {
+            search_from = after_name;
+            continue;
+        }
+        let gt_rel = xml[after_name..].find('>')?;
+        if gt_rel > 0 && xml.as_bytes()[after_name + gt_rel - 1] == b'/' {
+            // Self-closing tag `<Tag .../>`
+            search_from = after_name + gt_rel + 1;
+            continue;
+        }
+        let start = after_name + gt_rel + 1;
+        let end = lower[start..].find(&close)? + start;
+        let mut val = xml[start..end].trim();
+        if let Some(inner) = val
+            .strip_prefix("<![CDATA[")
+            .and_then(|s| s.strip_suffix("]]>"))
+        {
+            val = inner.trim();
+        }
+        return (!val.is_empty()).then(|| decode_xml_entities(val));
+    }
+    None
+}
+
+/// Normalize a manual series name (trimmed, repeated whitespace collapsed).
+/// Returns `None` if empty or whitespace-only.
+pub fn normalize_series_name(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    for word in raw.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// Format a UNIX epoch timestamp (seconds) as a concise UTC `YYYY-MM-DD HH:MM UTC` string.
+pub fn format_utc_timestamp(epoch_secs: u64) -> String {
+    if epoch_secs == 0 {
+        return "Never".to_owned();
+    }
+    let days = (epoch_secs / 86_400) as i64;
+    let secs_of_day = epoch_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let min = (secs_of_day % 3_600) / 60;
+
+    // Howard Hinnant's civil-from-days algorithm (exact Gregorian calendar, no unsafe/deps).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02} UTC")
 }
 
 #[cfg(test)]
@@ -524,10 +712,43 @@ mod tests {
     }
 
     #[test]
+    fn normalizes_series_and_merges_groups_case_insensitively() {
+        assert_eq!(normalize_series_name("   "), None);
+        assert_eq!(
+            normalize_series_name("  One   Piece  "),
+            Some("One Piece".to_owned())
+        );
+
+        let mut idx = LibraryIndex::default();
+        idx.upsert(LibraryEntry {
+            path: PathBuf::from("/a/v1.cbz"),
+            title: "Vol 1".into(),
+            series: Some("One Piece".into()),
+            page_count: 10,
+            ..Default::default()
+        });
+        idx.upsert(LibraryEntry {
+            path: PathBuf::from("/b/v2.cbz"),
+            title: "Vol 2".into(),
+            series: Some("one piece".into()),
+            page_count: 12,
+            ..Default::default()
+        });
+        let groups = idx.series_groups("", true);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].entry_indices.len(), 2);
+
+        idx.set_series(Path::new("/b/v2.cbz"), Some("Bleach".into()));
+        assert_eq!(idx.series_groups("", true).len(), 2);
+        assert_eq!(format_utc_timestamp(0), "Never");
+        assert_eq!(format_utc_timestamp(1_700_000_000), "2023-11-14 22:13 UTC");
+    }
+
+    #[test]
     fn parses_rich_comic_info_metadata() {
         let xml = r#"<ComicInfo>
-            <Title>Vol 1</Title>
-            <Series>Ruka &amp; Friends</Series>
+            <title lang="en">Vol 1</title>
+            <Series><![CDATA[Ruka & Friends]]></Series>
             <Number>1.5</Number>
             <Summary>A &lt;great&gt; story</Summary>
             <Writer>Jane Doe</Writer>
@@ -546,5 +767,64 @@ mod tests {
         assert_eq!(meta.publisher.as_deref(), Some("Indie"));
         assert_eq!(meta.genre.as_deref(), Some("Action, Drama"));
         assert_eq!(meta.year, Some(2025));
+    }
+
+    #[test]
+    fn progress_sort_treats_all_unread_books_equally() {
+        let mut idx = LibraryIndex::default();
+        idx.upsert(LibraryEntry {
+            path: PathBuf::from("/a/short_unread.cbz"),
+            title: "Alpha".into(),
+            page_count: 10,
+            last_page: 0,
+            ..Default::default()
+        });
+        idx.upsert(LibraryEntry {
+            path: PathBuf::from("/a/long_unread.cbz"),
+            title: "Beta".into(),
+            page_count: 200,
+            last_page: 0,
+            ..Default::default()
+        });
+        idx.upsert(LibraryEntry {
+            path: PathBuf::from("/a/started.cbz"),
+            title: "Gamma".into(),
+            page_count: 200,
+            last_page: 5,
+            ..Default::default()
+        });
+        let asc = idx.query_sorted("", SortBy::Progress, true, LibraryFilter::All, &HashMap::new());
+        // Alpha and Beta both score 0 (tie-broken by title), Gamma is ahead of both.
+        assert_eq!(asc, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn swap_remove_keeps_index_and_search_keys_consistent() {
+        let mut idx = LibraryIndex::default();
+        idx.upsert(LibraryEntry {
+            path: PathBuf::from("/a/one.cbz"),
+            title: "One".into(),
+            ..Default::default()
+        });
+        idx.upsert(LibraryEntry {
+            path: PathBuf::from("/a/two.cbz"),
+            title: "Two".into(),
+            ..Default::default()
+        });
+        idx.upsert(LibraryEntry {
+            path: PathBuf::from("/a/three.cbz"),
+            title: "Three".into(),
+            ..Default::default()
+        });
+        assert!(idx.remove_by_path(Path::new("/a/one.cbz")));
+        assert_eq!(idx.len(), 2);
+        assert!(idx.get_by_path(Path::new("/a/one.cbz")).is_none());
+        assert_eq!(
+            idx.get_by_path(Path::new("/a/three.cbz")).map(|e| e.title.as_str()),
+            Some("Three")
+        );
+        let q = idx.query_indices("three", true);
+        assert_eq!(q.len(), 1);
+        assert_eq!(idx.get(q[0]).map(|e| e.title.as_str()), Some("Three"));
     }
 }

@@ -11,8 +11,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::input::InputMode;
-use crate::library::{LibraryEntry, LibraryFilter, SortBy};
+use crate::library::{CardSize, LibraryEntry, LibraryFilter, SortBy};
 use crate::reader::{FitMode, ReadingDirection, SpreadOverride};
+use crate::themes::ReaderBackdrop;
 
 /// Current on-disk state schema version.
 pub const STATE_VERSION: u32 = 1;
@@ -56,7 +57,7 @@ pub enum ThemeMode {
 }
 
 impl ThemeMode {
-    pub const LABELS: [&'static str; 3] = ["System", "Light", "Dark"];
+    pub const LABELS: [&'static str; 3] = ["Auto", "Light", "Dark"];
 
     pub const fn index(self) -> usize {
         match self {
@@ -90,10 +91,17 @@ pub struct PersistedSettings {
     pub zoom_level: f32,
     pub webtoon_gapless: bool,
     pub group_series: bool,
-    pub list_view: bool,
+    pub card_size: CardSize,
     pub sort_by: SortBy,
     pub library_filter: LibraryFilter,
     pub theme_mode: ThemeMode,
+    pub transparency_blur: bool,
+    pub reader_backdrop: ReaderBackdrop,
+    pub builtin_theme: String,
+    pub custom_theme: Option<String>,
+    pub watch_folders: bool,
+    pub webtoon_padding: f32,
+    pub spread_ratio_threshold: f32,
 }
 
 impl Default for PersistedSettings {
@@ -110,10 +118,17 @@ impl Default for PersistedSettings {
             zoom_level: 1.0,
             webtoon_gapless: true,
             group_series: false,
-            list_view: false,
+            card_size: CardSize::default(),
             sort_by: SortBy::Title,
             library_filter: LibraryFilter::All,
             theme_mode: ThemeMode::System,
+            transparency_blur: true,
+            reader_backdrop: ReaderBackdrop::MatchTheme,
+            builtin_theme: "neutral".to_owned(),
+            custom_theme: None,
+            watch_folders: true,
+            webtoon_padding: 0.0,
+            spread_ratio_threshold: crate::reader::DEFAULT_SPREAD_RATIO_THRESHOLD,
         }
     }
 }
@@ -138,6 +153,8 @@ pub struct PersistedState {
     pub progress: HashMap<PathBuf, BookProgress>,
     pub bookmarks: HashMap<PathBuf, Vec<usize>>,
     pub spread_overrides: HashMap<PathBuf, HashMap<usize, SpreadOverride>>,
+    pub series_overrides: HashMap<PathBuf, String>,
+    pub marks: HashMap<PathBuf, HashMap<char, usize>>,
 }
 
 impl Default for PersistedState {
@@ -150,6 +167,8 @@ impl Default for PersistedState {
             progress: HashMap::new(),
             bookmarks: HashMap::new(),
             spread_overrides: HashMap::new(),
+            series_overrides: HashMap::new(),
+            marks: HashMap::new(),
         }
     }
 }
@@ -182,13 +201,18 @@ pub fn save_state_atomic(path: &Path, state: &PersistedState) -> io::Result<()> 
     tmp_name.push(format!(".tmp.{}", std::process::id()));
     let tmp_path = PathBuf::from(tmp_name);
 
-    let json = serde_json::to_vec_pretty(state)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let json =
+        serde_json::to_vec(state).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-    {
+    let write_res = (|| -> io::Result<()> {
         let mut file = File::create(&tmp_path)?;
         file.write_all(&json)?;
         file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
     fs::rename(&tmp_path, path)?;
     Ok(())

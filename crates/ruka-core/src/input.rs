@@ -33,6 +33,12 @@ pub enum Action {
     ZoomReset,
     ToggleFullscreen,
     ToggleBookmark,
+    ToggleBookmarksDrawer,
+    ToggleIncognito,
+    ToggleWebtoon,
+    CycleSpreadOverride,
+    ShowReaderInfo,
+    ToggleHelp,
     PrevVolume,
     NextVolume,
     FocusSearch,
@@ -207,6 +213,42 @@ pub const KEYBINDINGS: &[KeybindingEntry] = &[
         standard_hint: "Esc",
         vim_hint: "Esc",
     },
+    KeybindingEntry {
+        action: Action::ShowReaderInfo,
+        label: "Reader Info HUD",
+        standard_hint: "i",
+        vim_hint: "i",
+    },
+    KeybindingEntry {
+        action: Action::ToggleHelp,
+        label: "Keyboard Shortcuts Help",
+        standard_hint: "?",
+        vim_hint: "?",
+    },
+    KeybindingEntry {
+        action: Action::ToggleBookmarksDrawer,
+        label: "Bookmarks Drawer",
+        standard_hint: "Cmd/Ctrl+B",
+        vim_hint: "'b",
+    },
+    KeybindingEntry {
+        action: Action::ToggleIncognito,
+        label: "Incognito Mode",
+        standard_hint: "Cmd/Ctrl+Shift+I",
+        vim_hint: "Cmd/Ctrl+Shift+I",
+    },
+    KeybindingEntry {
+        action: Action::ToggleWebtoon,
+        label: "Toggle Webtoon Mode",
+        standard_hint: "w",
+        vim_hint: "w",
+    },
+    KeybindingEntry {
+        action: Action::CycleSpreadOverride,
+        label: "Cycle Spread Override",
+        standard_hint: "s",
+        vim_hint: "zs",
+    },
 ];
 
 /// Look up the active shortcut hint for `action` in `mode` (used by tooltips & menus).
@@ -251,9 +293,14 @@ pub fn resolve_key(
                 ',' => Some(Action::OpenSettings),
                 'o' => Some(Action::OpenArchive),
                 '\\' => Some(Action::ToggleSidebar),
+                'b' => Some(Action::ToggleBookmarksDrawer),
+                'i' if shift => Some(Action::ToggleIncognito),
                 _ => None,
             };
         }
+        KeyPress::Text("?") => return Some(Action::ToggleHelp),
+        KeyPress::Text(t) if t.eq_ignore_ascii_case("i") => return Some(Action::ShowReaderInfo),
+        KeyPress::Text(t) if t.eq_ignore_ascii_case("w") => return Some(Action::ToggleWebtoon),
         _ => {}
     }
 
@@ -323,6 +370,81 @@ pub fn resolve_key(
     }
 }
 
+/// Parsed Vim ex-command (`:double`, `:single`, `:layout`, `:incognito`, `:help`, `:q`, `:<page>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExCommand {
+    Double,
+    Single,
+    Layout,
+    Incognito,
+    Help,
+    Quit,
+    Page(usize),
+}
+
+/// Parse a Vim ex-command string (with or without leading `:`).
+pub fn parse_ex_command(raw: &str) -> Option<ExCommand> {
+    let cmd = raw.trim().strip_prefix(':').unwrap_or(raw.trim()).trim();
+    if cmd.is_empty() {
+        return None;
+    }
+    if let Ok(page_1based) = cmd.parse::<usize>() {
+        return Some(ExCommand::Page(page_1based.saturating_sub(1)));
+    }
+    match cmd.to_ascii_lowercase().as_str() {
+        "double" | "spread" => Some(ExCommand::Double),
+        "single" => Some(ExCommand::Single),
+        "layout" | "mode" => Some(ExCommand::Layout),
+        "incognito" | "private" => Some(ExCommand::Incognito),
+        "help" | "h" => Some(ExCommand::Help),
+        "q" | "quit" | "close" => Some(ExCommand::Quit),
+        _ => None,
+    }
+}
+
+/// Opt-in Vim modal state supporting counts (`5j`, `12G`), chords (`gg`, `zd`, `zs`),
+/// named marks (`ma`, `'a`, `''`), and ex-command input (`:double`, `:12`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VimState {
+    pub count: Option<u32>,
+    pub pending_g: bool,
+    pub pending_z: bool,
+    pub pending_mark: bool,
+    pub pending_quote: bool,
+    pub command_open: bool,
+    pub command_buf: String,
+}
+
+impl VimState {
+    pub fn has_pending(&self) -> bool {
+        self.count.is_some()
+            || self.pending_g
+            || self.pending_z
+            || self.pending_mark
+            || self.pending_quote
+            || self.command_open
+    }
+
+    pub fn clear_pending(&mut self) {
+        self.count = None;
+        self.pending_g = false;
+        self.pending_z = false;
+        self.pending_mark = false;
+        self.pending_quote = false;
+        self.command_open = false;
+        self.command_buf.clear();
+    }
+
+    pub fn push_digit(&mut self, digit: u32) {
+        let next = self.count.unwrap_or(0).saturating_mul(10).saturating_add(digit);
+        self.count = Some(next.min(9_999));
+    }
+
+    pub fn take_count(&mut self) -> Option<u32> {
+        self.count.take()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,5 +502,26 @@ mod tests {
             resolve_key(InputMode::Vim, &mut g, KeyPress::Text("/"), false),
             Some(Action::FocusSearch)
         );
+    }
+
+    #[test]
+    fn vim_state_tracks_counts_and_parses_ex_commands() {
+        let mut vim = VimState::default();
+        assert!(!vim.has_pending());
+        vim.push_digit(1);
+        vim.push_digit(2);
+        assert!(vim.has_pending());
+        assert_eq!(vim.take_count(), Some(12));
+        assert!(!vim.has_pending());
+
+        vim.pending_z = true;
+        vim.clear_pending();
+        assert!(!vim.has_pending());
+
+        assert_eq!(parse_ex_command(":double"), Some(ExCommand::Double));
+        assert_eq!(parse_ex_command("single"), Some(ExCommand::Single));
+        assert_eq!(parse_ex_command(":layout"), Some(ExCommand::Layout));
+        assert_eq!(parse_ex_command(":15"), Some(ExCommand::Page(14)));
+        assert_eq!(parse_ex_command(":unknown"), None);
     }
 }
