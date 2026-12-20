@@ -414,6 +414,7 @@ dependencies = [
  "ruka-core",
  "ruka-ui",
  "rune",
+ "rune-core",
  "rune-fs-watch",
  "rune-kit",
  "zip",
@@ -423,6 +424,7 @@ dependencies = [
 name = "ruka-core"
 version = "0.1.0"
 dependencies = [
+ "rune-core",
  "rune-toml",
  "serde",
  "serde_json",

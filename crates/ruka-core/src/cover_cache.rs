@@ -3,13 +3,11 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use crate::persistence::data_dir;
 
 const MAX_CACHED_COVER_BYTES: usize = 16 * 1024 * 1024;
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Default directory for cached cover image bytes.
 pub fn cover_cache_dir() -> PathBuf {
@@ -53,11 +51,25 @@ pub fn cover_cache_path(cache_dir: &Path, archive_path: &Path) -> Option<PathBuf
     ))
 }
 
+/// Read cached cover bytes at an already-computed cache path if present and within size budget.
+pub fn read_cached_cover_at(cache_path: &Path) -> Option<Vec<u8>> {
+    let bytes = fs::read(cache_path).ok()?;
+    (!bytes.is_empty() && bytes.len() <= MAX_CACHED_COVER_BYTES).then_some(bytes)
+}
+
 /// Read cached cover bytes for `archive_path` if present and within size budget.
 pub fn read_cached_cover(cache_dir: &Path, archive_path: &Path) -> Option<Vec<u8>> {
     let path = cover_cache_path(cache_dir, archive_path)?;
-    let bytes = fs::read(path).ok()?;
-    (!bytes.is_empty() && bytes.len() <= MAX_CACHED_COVER_BYTES).then_some(bytes)
+    read_cached_cover_at(&path)
+}
+
+/// Persist raw cover bytes directly to an already-computed cache path using native
+/// `rune_core::fs::write_atomic_nosync` (symlink-safe, no per-thumbnail fsync stall).
+pub fn write_cached_cover_at(cache_path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if bytes.is_empty() || bytes.len() > MAX_CACHED_COVER_BYTES {
+        return Ok(());
+    }
+    rune_core::fs::write_atomic_nosync(cache_path, bytes)
 }
 
 /// Persist raw cover bytes for `archive_path` into `cache_dir`.
@@ -68,17 +80,7 @@ pub fn write_cached_cover(cache_dir: &Path, archive_path: &Path, bytes: &[u8]) -
     let Some(path) = cover_cache_path(cache_dir, archive_path) else {
         return Ok(());
     };
-    fs::create_dir_all(cache_dir)?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = cache_dir.join(format!(
-        "{}.tmp.{}.{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("cover"),
-        std::process::id(),
-        seq
-    ));
-    fs::write(&tmp, bytes)?;
-    fs::rename(tmp, path)?;
-    Ok(())
+    write_cached_cover_at(&path, bytes)
 }
 
 /// Total size in bytes of all cached cover files in `cache_dir`.

@@ -13,6 +13,7 @@ license = "MIT"
 
 [workspace.dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "2ce0f68c6c52c4e37d70489b030d0d0f74b4067d", features = ["avif", "jxl", "native-file-dialog", "windows-system-material"] }
+rune-core = { git = "https://github.com/anomalyco/rune", rev = "2ce0f68c6c52c4e37d70489b030d0d0f74b4067d", default-features = false }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "2ce0f68c6c52c4e37d70489b030d0d0f74b4067d", features = ["zoom-pan"] }
 rune-toml = { git = "https://github.com/anomalyco/rune", rev = "2ce0f68c6c52c4e37d70489b030d0d0f74b4067d" }
 rune-fs-watch = { git = "https://github.com/anomalyco/rune", rev = "2ce0f68c6c52c4e37d70489b030d0d0f74b4067d" }

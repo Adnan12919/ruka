@@ -11,19 +11,20 @@ mod watcher;
 mod workers;
 
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ruka_core::input::Action;
 use ruka_core::library::LibraryIndex;
-use ruka_core::persistence::{SaveWorker, ThemeMode, default_state_path, load_state, now_epoch_secs};
+use ruka_core::persistence::{SaveWorker, ThemeMode, default_state_path, load_state};
 use ruka_core::reader::{FitMode, ReadingDirection};
 use ruka_core::themes::{ensure_starter_themes_file, load_custom_themes, themes_toml_path};
 use ruka_ui::icons;
 use ruka_ui::primitives::{action_icon_button, apply_surface_material, frost_new_overlays};
 use ruka_ui::shell::{NavSection, build_shell};
-use ruka_ui::theme::ruka_kit;
+use ruka_ui::theme::{glass_modal_kit, ruka_kit};
 use rune::{
     AppSpec, Cx, El, GpuBudget, ImageCache, Tx, Waker, WindowBackdrop, col, el, text,
 };
@@ -77,7 +78,11 @@ fn setup(s: &mut State, waker: Waker) {
     let cover_paths: Vec<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
     if let Ok(mut guard) = s.out.lock() {
         guard.library = LibraryIndex::from_entries(entries);
-        guard.series_overrides = s.series_overrides_by_path.clone();
+        guard.series_overrides = s
+            .series_overrides_by_path
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
     }
 
     s.save_worker = Some(SaveWorker::spawn(state_path));
@@ -144,26 +149,26 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let reduced_transparency = !s.transparency_blur || cx.system_reduced_transparency();
     let increased_contrast = cx.system_increased_contrast();
     let text_scale = cx.system_text_scale();
-    let kit_key = crate::state::KitCacheKey {
-        dark,
-        text_scale_bits: text_scale.to_bits(),
-        rounding: s.card_rounding.index() as u8,
-        compositor_blur,
-        reduced_transparency,
-        increased_contrast,
-        builtin_theme: s.builtin_theme.clone(),
-        custom_theme: s.custom_theme.clone(),
-        custom_themes_gen: s.custom_themes_gen,
-    };
-    let k = {
+    let rounding = s.card_rounding.index() as u8;
+    let kits = {
         let cached = s
             .kit_cache
             .borrow()
             .as_ref()
-            .filter(|(ck, _)| *ck == kit_key)
-            .map(|(_, kit)| kit.clone());
+            .filter(|(ck, _)| {
+                ck.dark == dark
+                    && ck.text_scale_bits == text_scale.to_bits()
+                    && ck.rounding == rounding
+                    && ck.compositor_blur == compositor_blur
+                    && ck.reduced_transparency == reduced_transparency
+                    && ck.increased_contrast == increased_contrast
+                    && ck.builtin_theme == s.builtin_theme
+                    && ck.custom_theme == s.custom_theme
+                    && ck.custom_themes_gen == s.custom_themes_gen
+            })
+            .map(|(_, kits)| kits.clone());
         match cached {
-            Some(kit) => kit,
+            Some(kits) => kits,
             None => {
                 let built = ruka_kit(
                     dark,
@@ -175,11 +180,33 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     Some(s.active_builtin_theme()),
                     s.active_custom_theme(),
                 );
-                *s.kit_cache.borrow_mut() = Some((kit_key, built.clone()));
-                built
+                let glass = glass_modal_kit(&built);
+                let mut dialog = glass.clone();
+                dialog.c.layer_01 = rune::Color::TRANSPARENT;
+                let neutral = rune_kit::Kit::neutral(dark);
+                let kits = crate::state::CachedKits {
+                    main: Rc::new(built),
+                    glass: Rc::new(glass),
+                    dialog: Rc::new(dialog),
+                    neutral: Rc::new(neutral),
+                };
+                let kit_key = crate::state::KitCacheKey {
+                    dark,
+                    text_scale_bits: text_scale.to_bits(),
+                    rounding,
+                    compositor_blur,
+                    reduced_transparency,
+                    increased_contrast,
+                    builtin_theme: s.builtin_theme.clone(),
+                    custom_theme: s.custom_theme.clone(),
+                    custom_themes_gen: s.custom_themes_gen,
+                };
+                *s.kit_cache.borrow_mut() = Some((kit_key, kits.clone()));
+                kits
             }
         }
     };
+    let k: &rune_kit::Kit = &kits.main;
     let mut overlays = Vec::new();
     let out = s.out.lock().ok();
     let title = if s.reading {
@@ -200,14 +227,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     let dir_btn = IconButton::new(dir_icon)
         .help(s.direction.label())
-        .on_press(|s: &mut State| {
-            s.direction = s.direction.next();
-            if s.direction != ReadingDirection::VerticalScroll {
-                s.prev_non_webtoon_dir = s.direction;
-            }
-            s.show_toast(s.direction.label());
-            s.schedule_save();
-        })
+        .on_press(|s: &mut State| s.set_direction(s.direction.next()))
         .build(&k);
 
     let spread_icon = if s.double_spread {
@@ -246,8 +266,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let is_full_screen = cx.is_full_screen();
     let mut toolbar = Toolbar::new().title(title);
     if s.reading {
-        let zoom_pct = (s.zoom_pan.scale() * 100.0).round().max(1.0) as u32;
-        let custom_zoom = !s.zoom_pan.fitted();
+        let zoom_pct = s.effective_zoom_pct();
+        let custom_zoom = if s.direction == ReadingDirection::VerticalScroll {
+            (s.webtoon_zoom - 1.0).abs() > 0.01
+        } else {
+            !s.zoom_pan.fitted()
+        };
         let mut fit_options: Vec<SelectOption> = FitMode::ALL
             .into_iter()
             .map(|m| SelectOption::new(m.id(), m.label()))
@@ -322,19 +346,19 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         match s.shell.active {
             NavSection::ContinueReading => continue_reading_view(s, out.as_deref(), &k),
-            NavSection::Library => library_view(s, out.as_deref(), pane_w, &k, &mut overlays),
+            NavSection::Library => library_view(s, out.as_deref(), pane_w, &kits.main, &mut overlays),
         }
     };
 
     // Settings uses its own opaque, clipped SplitView dialog surface; skip full-screen
     // wrapper backdrop blur on dialogs so Light Mode never clips or bleeds through.
-    settings_modal(s, out.as_deref(), [vw, vh], reduced_motion, &k, &mut overlays);
-    help_modal(s, &k, &mut overlays);
-    bookmarks_drawer_modal(s, &k, &mut overlays);
-    series_dialog_modal(s, &k, &mut overlays);
-    details_modal(s, out.as_deref(), &k, &mut overlays);
-    properties_modal(s, out.as_deref(), &k, &mut overlays);
-    confirm_modal(s, &k, &mut overlays);
+    settings_modal(s, out.as_deref(), [vw, vh], reduced_motion, &kits, &mut overlays);
+    help_modal(s, &kits.glass, &mut overlays);
+    bookmarks_drawer_modal(s, &kits.glass, &mut overlays);
+    series_dialog_modal(s, &kits.glass, &mut overlays);
+    details_modal(s, out.as_deref(), &kits.glass, &mut overlays);
+    properties_modal(s, out.as_deref(), &kits.glass, &mut overlays);
+    confirm_modal(s, &kits.glass, &mut overlays);
     let modal_start = overlays.len();
     vim_command_bar(s, &k, &mut overlays);
     if let Some(msg) = s.toast_msg.as_deref() {
@@ -347,11 +371,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 
     let root_view = if s.reading {
         let inset = cx.titlebar_inset();
-        let toolbar_el = apply_surface_material(
-            toolbar.material(rune::SystemMaterial::Popover).build(&k),
-            &k,
-            rune::SystemMaterial::Popover,
-        );
+        let toolbar_el = if k.metrics.popup_backdrop.is_some() {
+            toolbar.material(rune::SystemMaterial::Popover).build(&k)
+        } else {
+            toolbar.build(&k)
+        };
         let header = if inset > 0.0 {
             el().w_full().pl(inset).child(toolbar_el)
         } else {
@@ -418,11 +442,23 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                 entry.date_added_epoch_secs = ts;
             }
         }
+        s.progress_version = s.progress_version.wrapping_add(1);
         s.schedule_save();
         changed = true;
     }
 
     if s.reading {
+        if s.direction == ReadingDirection::VerticalScroll
+            && let Some(target_page) = s.pending_webtoon_scroll_page.get()
+        {
+            let page_count = s.out.lock().map_or(0, |o| o.page_count);
+            if page_count > 0 {
+                let target = target_page.min(page_count - 1);
+                s.pending_webtoon_scroll_page.set(None);
+                tx.scroll_key_to(format!("reader-webtoon-rows/page-{target}"), 0.0);
+                changed = true;
+            }
+        }
         if let Some(scale) = s.pending_zoom_restore.take() {
             s.zoom_pan.set_view(
                 rune_kit::zoom_pan::ZoomPanView::Held {
@@ -451,60 +487,29 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
 
-    if s.reading && s.direction == ReadingDirection::VerticalScroll {
-        let visible_page = s.last_webtoon_page.load(Ordering::Relaxed);
-        if visible_page != usize::MAX {
-            let updated_path = {
-                let Ok(mut out) = s.out.lock() else {
-                    return changed;
-                };
-                if out.page_count > 0 && visible_page != out.current_page {
-                    let target = visible_page.min(out.page_count - 1);
-                    out.current_page = target;
-                    if let Some(path) = out.active_path.clone() {
-                        out.library.set_progress(&path, target);
-                        Some((path, target))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            };
-            if let Some((path, target)) = updated_path {
-                if !s.incognito {
-                    let entry = s.progress_meta.entry(path).or_default();
-                    entry.last_page = target;
-                    entry.last_read_epoch_secs = now_epoch_secs();
-                    s.schedule_save();
-                }
-                changed = true;
-            }
+    // Schedule exact native wakeups for toast dismissal and debounced persistence saves
+    // so timers fire on time with zero idle polling frames.
+    if let Some(until) = s.toast_until {
+        let now = Instant::now();
+        if now >= until {
+            s.toast_msg = None;
+            s.toast_until = None;
+            changed = true;
+        } else {
+            tx.wake_after(until.duration_since(now));
         }
-    }
-
-    if let Some(started) = s.slide_started {
-        if started.elapsed() >= s.slide_duration {
-            s.slide_started = None;
-            s.slide_dir = 0.0;
-        }
-        changed = true;
-    }
-
-    if let Some(until) = s.toast_until
-        && Instant::now() >= until
-    {
-        s.toast_msg = None;
-        s.toast_until = None;
-        changed = true;
     }
 
     if s.save_dirty.get()
-        && s.save_dirty_at
-            .get()
-            .is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(500))
+        && let Some(dirty_at) = s.save_dirty_at.get()
     {
-        s.commit_deferred_save();
+        const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+        let elapsed = dirty_at.elapsed();
+        if elapsed >= SAVE_DEBOUNCE {
+            s.commit_deferred_save();
+        } else {
+            tx.wake_after(SAVE_DEBOUNCE - elapsed);
+        }
     }
 
     changed
@@ -1152,5 +1157,111 @@ mod tests {
         s_prop.toast_msg = Some("Cover cache cleared".into());
         let mut rt_prop = Runtime::new(s_prop, view, (1100.0, 760.0), env);
         rt_prop.frame(0.0);
+    }
+
+    #[test]
+    fn webtoon_mode_does_not_loop_prefetch_or_drift_page() {
+        let (tx, rx) = mpsc::channel::<ReaderCmd>();
+        let mut st = State::default();
+        st.reading = true;
+        st.direction = ReadingDirection::VerticalScroll;
+        st.reader_tx = Some(tx);
+        if let Ok(mut out) = st.out.lock() {
+            out.active_path = Some(PathBuf::from("/manga/webtoon.cbz"));
+            out.page_count = 207;
+            out.current_page = 0;
+        }
+
+        let mut rt = Runtime::new(
+            st,
+            view,
+            (1100.0, 760.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt.on_key = Some(on_key);
+        for i in 0..10 {
+            rt.frame(i as f64 / 60.0);
+        }
+
+        // Scroll viewport must fill the reader pane below the toolbar.
+        let (rect, _) = rt
+            .presented("reader-webtoon-scroll")
+            .expect("webtoon scroll viewport presented");
+        assert!(
+            rect[2] >= 1090.0 && rect[3] >= 700.0,
+            "webtoon viewport must fill reader area, got {rect:?}"
+        );
+
+        // Exactly ONE prefetch request for page 0 across 10 frames (no runaway loop!).
+        let mut cmds = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let ReaderCmd::LoadWindow(idx) = cmd {
+                cmds.push(idx);
+            }
+        }
+        assert_eq!(cmds, vec![0], "webtoon must prefetch page 0 exactly once");
+        assert_eq!(
+            rt.state.out.lock().map(|o| o.current_page).unwrap_or(999),
+            0,
+            "webtoon must not drift current_page across overscanned rows"
+        );
+
+        // Two-finger pinch-out zooms in, pinch-in zooms back out natively in Webtoon mode.
+        let initial_zoom = rt.state.webtoon_zoom;
+        rt.touch(1, rune::TouchPhase::Started, 400.0, 380.0, 0.20);
+        rt.touch(2, rune::TouchPhase::Started, 520.0, 380.0, 0.21);
+        rt.touch(2, rune::TouchPhase::Moved, 700.0, 380.0, 0.22);
+        rt.touch(2, rune::TouchPhase::Ended, 700.0, 380.0, 0.23);
+        rt.touch(1, rune::TouchPhase::Ended, 400.0, 380.0, 0.24);
+        rt.frame(11.0 / 60.0);
+        let zoomed_in = rt.state.webtoon_zoom;
+        assert!(
+            zoomed_in > initial_zoom,
+            "webtoon pinch-out must zoom in ({zoomed_in} vs {initial_zoom})"
+        );
+
+        rt.touch(1, rune::TouchPhase::Started, 400.0, 380.0, 0.30);
+        rt.touch(2, rune::TouchPhase::Started, 700.0, 380.0, 0.31);
+        rt.touch(2, rune::TouchPhase::Moved, 460.0, 380.0, 0.32);
+        rt.touch(2, rune::TouchPhase::Ended, 460.0, 380.0, 0.33);
+        rt.touch(1, rune::TouchPhase::Ended, 400.0, 380.0, 0.34);
+        rt.frame(12.0 / 60.0);
+        assert!(
+            rt.state.webtoon_zoom < zoomed_in,
+            "webtoon pinch-in must zoom out ({} vs {zoomed_in})",
+            rt.state.webtoon_zoom
+        );
+
+        // HUD summary must reflect Webtoon mode and Webtoon zoom (not single-page ZoomPan).
+        assert_eq!(
+            rt.state.effective_zoom_pct(),
+            (rt.state.webtoon_zoom * 100.0).round().max(1.0) as u32
+        );
+        assert!(rt.state.reader_info_summary().contains("Webtoon"));
+
+        // Jumping to page 0 even when already at page 0 must still queue a scroll-to-top.
+        rt.state.jump_to_page(0);
+        assert_eq!(rt.state.pending_webtoon_scroll_page.get(), Some(0));
+    }
+
+    #[test]
+    fn native_probe_raster_extracts_upright_dimensions() {
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        assert_eq!(workers::probe_upright_dims(PNG_1X1), Some((1, 1)));
+        const JPEG_640X480: &[u8] = &[
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x01, 0xE0, 0x02, 0x80, 0x01, 0x01, 0x11,
+            0x00,
+        ];
+        assert_eq!(workers::probe_upright_dims(JPEG_640X480), Some((640, 480)));
+        assert_eq!(workers::probe_upright_dims(b"not an image"), None);
     }
 }

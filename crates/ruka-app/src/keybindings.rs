@@ -150,30 +150,38 @@ pub fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
     let rtl = s.direction == ReadingDirection::RightToLeft;
     match action {
         Action::NextPage => {
-            for _ in 0..count.unwrap_or(1) {
-                s.turn_page(true);
+            if s.direction == ReadingDirection::VerticalScroll {
+                tx.scroll_page("reader-webtoon-scroll", count.unwrap_or(1) as i32);
+            } else {
+                for _ in 0..count.unwrap_or(1) {
+                    s.turn_page(true);
+                }
             }
         }
         Action::PrevPage => {
-            for _ in 0..count.unwrap_or(1) {
-                s.turn_page(false);
+            if s.direction == ReadingDirection::VerticalScroll {
+                tx.scroll_page("reader-webtoon-scroll", -(count.unwrap_or(1) as i32));
+            } else {
+                for _ in 0..count.unwrap_or(1) {
+                    s.turn_page(false);
+                }
             }
         }
         Action::TurnLeft => s.turn_page(rtl),
         Action::TurnRight => s.turn_page(!rtl),
         Action::ScrollDown => {
-            let steps = count.unwrap_or(1) as f32;
-            if s.direction == ReadingDirection::VerticalScroll
-                || !s.zoom_pan.pan_by([0.0, -120.0 * steps], tx)
-            {
+            let steps = count.unwrap_or(1) as f64;
+            if s.direction == ReadingDirection::VerticalScroll {
+                tx.scroll_by_f64("reader-webtoon-scroll", None, Some(180.0 * steps));
+            } else if !s.zoom_pan.pan_by([0.0, -120.0 * steps as f32], tx) {
                 s.turn_page(true);
             }
         }
         Action::ScrollUp => {
-            let steps = count.unwrap_or(1) as f32;
-            if s.direction == ReadingDirection::VerticalScroll
-                || !s.zoom_pan.pan_by([0.0, 120.0 * steps], tx)
-            {
+            let steps = count.unwrap_or(1) as f64;
+            if s.direction == ReadingDirection::VerticalScroll {
+                tx.scroll_by_f64("reader-webtoon-scroll", None, Some(-180.0 * steps));
+            } else if !s.zoom_pan.pan_by([0.0, 120.0 * steps as f32], tx) {
                 s.turn_page(false);
             }
         }
@@ -230,16 +238,28 @@ pub fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
             s.schedule_save();
         }
         Action::ZoomIn => {
-            s.zoom_pan.zoom_by(1.25, tx);
-            s.sync_zoom_level();
+            if s.direction == ReadingDirection::VerticalScroll {
+                s.set_webtoon_zoom(s.webtoon_zoom * 1.25);
+            } else {
+                s.zoom_pan.zoom_by(1.25, tx);
+                s.sync_zoom_level();
+            }
         }
         Action::ZoomOut => {
-            s.zoom_pan.zoom_by(1.0 / 1.25, tx);
-            s.sync_zoom_level();
+            if s.direction == ReadingDirection::VerticalScroll {
+                s.set_webtoon_zoom(s.webtoon_zoom / 1.25);
+            } else {
+                s.zoom_pan.zoom_by(1.0 / 1.25, tx);
+                s.sync_zoom_level();
+            }
         }
         Action::ZoomReset => {
-            s.zoom_pan.fit(tx);
-            s.sync_zoom_level();
+            if s.direction == ReadingDirection::VerticalScroll {
+                s.set_webtoon_zoom(1.0);
+            } else {
+                s.zoom_pan.fit(tx);
+                s.sync_zoom_level();
+            }
         }
         Action::ToggleFullscreen => tx.toggle_full_screen(),
         Action::ToggleBookmark => s.toggle_bookmark(),

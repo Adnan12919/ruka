@@ -8,8 +8,8 @@ use rune::Icon;
 // Re-export native rune-kit glyphs directly (zero duplication).
 pub use rune_kit::glyphs::{
     ARROW_RIGHT, CALENDAR, CHECK, CHEVRON_DOWN, CHEVRON_LEFT, CHEVRON_RIGHT, CHEVRON_UP,
-    CIRCLE_CHECK, CIRCLE_X, CLOCK, CLOSE, EYE, EYE_OFF, FIT, FOLDER, INFO, KEYBOARD, MINUS, PLUS,
-    SEARCH, STAR, STAR_FILLED, WARNING,
+    CIRCLE_CHECK, CIRCLE_X, CLOCK, CLOSE, EYE, EYE_OFF, FIT, FOLDER, FOLDER_OPEN, INFO, KEYBOARD,
+    MINUS, PLUS, SEARCH, STAR, STAR_FILLED, WARNING,
 };
 
 pub static LIBRARY: Icon = Icon {
@@ -40,12 +40,6 @@ pub static SORT: Icon = Icon {
     name: "ruka-sort",
     view: 16.0,
     body: r#"<path d="M3 4.5h10M5 8h6M7 11.5h2" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>"#,
-};
-
-pub static FOLDER_OPEN: Icon = Icon {
-    name: "ruka-folder-open",
-    view: 16.0,
-    body: r#"<path d="M2 4.5A1.5 1.5 0 0 1 3.5 3H6l1.3 1.5h5.2A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/>"#,
 };
 
 pub static BOOKMARK: Icon = Icon {

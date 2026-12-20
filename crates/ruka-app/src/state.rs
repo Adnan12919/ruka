@@ -9,7 +9,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use ruka_core::input::{ExCommand, InputMode, VimState, parse_ex_command};
-use ruka_core::library::{CardSize, LibraryFilter, LibraryIndex, SortBy, normalize_series_name};
+use ruka_core::library::{
+    CardSize, LibraryFilter, LibraryIndex, SeriesGroup, SortBy, normalize_series_name,
+};
+use rune_core::{FxHashMap, FxHashSet};
 use ruka_core::persistence::{
     BookProgress, PersistedSettings, PersistedState, SaveWorker, ThemeMode, now_epoch_secs,
 };
@@ -53,17 +56,17 @@ pub struct WorkerOut {
     pub page_count: usize,
     pub current_page: usize,
     pub archive_loaded: bool,
-    pub pages: HashMap<usize, Image>,
-    pub probed_dims: HashMap<usize, (u32, u32)>,
+    pub pages: FxHashMap<usize, Image>,
+    pub probed_dims: FxHashMap<usize, (u32, u32)>,
     /// Monotonic counter bumped whenever `probed_dims` or `pages` changes, keeping
     /// `SpreadPlan` cache hits O(1) on steady frames.
     pub dims_version: u64,
-    pub failed_pages: HashSet<usize>,
+    pub failed_pages: FxHashSet<usize>,
     pub active_cancel: Option<Arc<AtomicBool>>,
     pub library: LibraryIndex,
-    pub covers: HashMap<PathBuf, Image>,
-    pub missing_paths: HashSet<PathBuf>,
-    pub series_overrides: HashMap<PathBuf, String>,
+    pub covers: FxHashMap<PathBuf, Image>,
+    pub missing_paths: FxHashSet<PathBuf>,
+    pub series_overrides: FxHashMap<PathBuf, String>,
     pub added_timestamps: Vec<(PathBuf, u64)>,
     pub cover_cache_bytes: u64,
     pub import_in_flight: usize,
@@ -132,11 +135,30 @@ pub enum ConfirmAction {
 #[derive(Default)]
 pub struct LibraryQueryCache {
     pub lib_version: u64,
+    pub progress_version: u64,
     pub query: String,
     pub sort_by: SortBy,
     pub sort_asc: bool,
     pub filter: LibraryFilter,
     pub indices: Vec<usize>,
+    pub series_lib_version: u64,
+    pub series_query: String,
+    pub series_sort_asc: bool,
+    pub series_filter: LibraryFilter,
+    pub series_groups: Rc<[SeriesGroup]>,
+    pub continue_lib_version: u64,
+    pub continue_progress_version: u64,
+    pub continue_indices: Vec<usize>,
+}
+
+/// Shared reference-counted `Kit` variants cached once per theme/env change so `view()`,
+/// `library_view()`, and modals incur zero deep `Kit` clones per frame.
+#[derive(Clone)]
+pub struct CachedKits {
+    pub main: Rc<rune_kit::Kit>,
+    pub glass: Rc<rune_kit::Kit>,
+    pub dialog: Rc<rune_kit::Kit>,
+    pub neutral: Rc<rune_kit::Kit>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -226,19 +248,19 @@ pub struct State {
     pub toast_msg: Option<String>,
     pub toast_until: Option<Instant>,
     pub zoom_pan: ZoomPan,
+    pub webtoon_zoom: f32,
     pub viewport_narrow: AtomicBool,
     pub reduced_motion: AtomicBool,
     pub last_viewport_width: AtomicU32,
     pub last_viewport_height: AtomicU32,
     pub last_webtoon_prefetch: AtomicUsize,
-    pub last_webtoon_page: AtomicUsize,
+    pub pending_webtoon_scroll_page: Cell<Option<usize>>,
     pub slide_dir: f32,
-    pub slide_started: Option<Instant>,
-    pub slide_duration: Duration,
     pub query_cache: RefCell<LibraryQueryCache>,
     pub spread_plan_cache: RefCell<Option<(SpreadPlanKey, Rc<SpreadPlan>)>>,
     pub overrides_version: u64,
-    pub kit_cache: RefCell<Option<(KitCacheKey, rune_kit::Kit)>>,
+    pub progress_version: u64,
+    pub kit_cache: RefCell<Option<(KitCacheKey, CachedKits)>>,
     pub custom_themes_gen: u64,
     pub save_dirty: Cell<bool>,
     pub save_dirty_at: Cell<Option<Instant>>,
@@ -317,18 +339,18 @@ impl Default for State {
             toast_msg: None,
             toast_until: None,
             zoom_pan: ZoomPan::new(),
+            webtoon_zoom: 1.0,
             viewport_narrow: AtomicBool::new(false),
             reduced_motion: AtomicBool::new(false),
             last_viewport_width: AtomicU32::new(0.0f32.to_bits()),
             last_viewport_height: AtomicU32::new(0.0f32.to_bits()),
             last_webtoon_prefetch: AtomicUsize::new(usize::MAX),
-            last_webtoon_page: AtomicUsize::new(usize::MAX),
+            pending_webtoon_scroll_page: Cell::new(None),
             slide_dir: 0.0,
-            slide_started: None,
-            slide_duration: Duration::from_millis(140),
             query_cache: RefCell::new(LibraryQueryCache::default()),
             spread_plan_cache: RefCell::new(None),
             overrides_version: 0,
+            progress_version: 0,
             kit_cache: RefCell::new(None),
             custom_themes_gen: 0,
             save_dirty: Cell::new(false),
@@ -436,6 +458,24 @@ impl State {
             }
         }
 
+        let threshold_bits = self.spread_ratio_threshold.to_bits();
+        {
+            let borrow = self.spread_plan_cache.borrow();
+            if let Some((ref cached_key, ref cached_plan)) = *borrow
+                && cached_key.active_path.as_deref() == out.active_path.as_deref()
+                && cached_key.page_count == out.page_count
+                && cached_key.direction == self.direction
+                && cached_key.double_spread == self.double_spread
+                && cached_key.first_page_is_cover == self.first_page_is_cover
+                && cached_key.narrow == narrow
+                && cached_key.threshold_bits == threshold_bits
+                && cached_key.dims_version == out.dims_version
+                && cached_key.async_dims_fingerprint == async_dims_fingerprint
+                && cached_key.overrides_version == self.overrides_version
+            {
+                return Rc::clone(cached_plan);
+            }
+        }
         let key = SpreadPlanKey {
             active_path: out.active_path.clone(),
             page_count: out.page_count,
@@ -443,16 +483,11 @@ impl State {
             double_spread: self.double_spread,
             first_page_is_cover: self.first_page_is_cover,
             narrow,
-            threshold_bits: self.spread_ratio_threshold.to_bits(),
+            threshold_bits,
             dims_version: out.dims_version,
             async_dims_fingerprint,
             overrides_version: self.overrides_version,
         };
-        if let Some((ref cached_key, ref cached_plan)) = *self.spread_plan_cache.borrow()
-            && *cached_key == key
-        {
-            return Rc::clone(cached_plan);
-        }
         let overrides = out
             .active_path
             .as_deref()
@@ -499,15 +534,45 @@ impl State {
         });
     }
 
+    pub fn set_webtoon_zoom(&mut self, zoom: f32) -> bool {
+        let next = if zoom.is_finite() {
+            zoom.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+        if (next - self.webtoon_zoom).abs() < 0.002 {
+            return false;
+        }
+        self.webtoon_zoom = next;
+        true
+    }
+
+    pub fn set_direction(&mut self, dir: ReadingDirection) {
+        self.direction = dir;
+        if dir != ReadingDirection::VerticalScroll {
+            self.prev_non_webtoon_dir = dir;
+        }
+        self.last_webtoon_prefetch
+            .store(usize::MAX, Ordering::Relaxed);
+        if dir == ReadingDirection::VerticalScroll {
+            let cur = self.out.lock().map_or(0, |o| o.current_page);
+            self.pending_webtoon_scroll_page
+                .set((cur > 0).then_some(cur));
+        } else {
+            self.pending_webtoon_scroll_page.set(None);
+        }
+        self.show_toast(dir.label());
+        self.schedule_save();
+    }
+
     pub fn toggle_webtoon(&mut self) {
-        if self.direction == ReadingDirection::VerticalScroll {
-            self.direction = self.prev_non_webtoon_dir;
+        let next = if self.direction == ReadingDirection::VerticalScroll {
+            self.prev_non_webtoon_dir
         } else {
             self.prev_non_webtoon_dir = self.direction;
-            self.direction = ReadingDirection::VerticalScroll;
-        }
-        self.show_toast(self.direction.label());
-        self.schedule_save();
+            ReadingDirection::VerticalScroll
+        };
+        self.set_direction(next);
     }
 
     pub fn set_mark(&mut self, mark: char) {
@@ -567,11 +632,7 @@ impl State {
                 self.show_toast("Double-Page Spread: Off");
                 self.schedule_save();
             }
-            ExCommand::Layout => {
-                self.direction = self.direction.next();
-                self.show_toast(self.direction.label());
-                self.schedule_save();
-            }
+            ExCommand::Layout => self.set_direction(self.direction.next()),
             ExCommand::Incognito => self.toggle_incognito(),
             ExCommand::Help => self.help_open = true,
             ExCommand::Quit => self.close_reader(),
@@ -673,6 +734,7 @@ impl State {
         }
         if let Some(meta) = self.progress_meta.get_mut(path) {
             meta.last_page = 0;
+            self.progress_version = self.progress_version.wrapping_add(1);
         }
         self.show_toast("Progress reset");
         self.schedule_save();
@@ -753,6 +815,16 @@ impl State {
         self.toast_until = Some(Instant::now() + Duration::from_millis(3500));
     }
 
+    /// Active reader zoom percentage across both paged (`ZoomPan`) and Webtoon modes.
+    pub fn effective_zoom_pct(&self) -> u32 {
+        let scale = if self.direction == ReadingDirection::VerticalScroll {
+            self.webtoon_zoom
+        } else {
+            self.zoom_pan.scale()
+        };
+        (scale * 100.0).round().max(1.0) as u32
+    }
+
     /// Single formatted reader status string for `i` HUD toast and info button.
     pub fn reader_info_summary(&self) -> String {
         let (page, total) = self
@@ -765,11 +837,17 @@ impl State {
         } else {
             format!("{} / {total}", page + 1)
         };
-        let zoom_pct = (self.zoom_pan.scale() * 100.0).round() as u32;
-        let spread = if self.double_spread { "Spread" } else { "Single" };
+        let zoom_pct = self.effective_zoom_pct();
+        let layout_label = if self.direction == ReadingDirection::VerticalScroll {
+            "Webtoon"
+        } else if self.double_spread {
+            "Spread"
+        } else {
+            "Single"
+        };
         let incog = if self.incognito { " · Incognito" } else { "" };
         format!(
-            "Page {page_str} · {} · {zoom_pct}% · {} · {spread}{incog}",
+            "Page {page_str} · {} · {zoom_pct}% · {} · {layout_label}{incog}",
             self.fit.label(),
             self.direction.label(),
         )
@@ -808,6 +886,9 @@ impl State {
     pub fn apply_fit_mode(&mut self, mode: FitMode, tx: &mut rune::Tx) {
         self.fit = mode;
         self.pending_fit_apply = false;
+        if self.direction == ReadingDirection::VerticalScroll {
+            self.webtoon_zoom = 1.0;
+        }
         let vw = f32::from_bits(self.last_viewport_width.load(Ordering::Relaxed)).max(320.0);
         let vh = (f32::from_bits(self.last_viewport_height.load(Ordering::Relaxed)) - 48.0).max(240.0);
         let narrow = self.viewport_narrow.load(Ordering::Relaxed);
@@ -839,10 +920,9 @@ impl State {
             self.pending_fit_apply = self.fit != FitMode::FitPage;
         }
         self.jump_history = None;
-        self.slide_started = None;
         self.slide_dir = 0.0;
         self.last_webtoon_prefetch.store(usize::MAX, Ordering::Relaxed);
-        self.last_webtoon_page.store(usize::MAX, Ordering::Relaxed);
+        self.webtoon_zoom = 1.0;
         self.reading = true;
         self.bookmarks = self
             .bookmarks_by_path
@@ -871,6 +951,8 @@ impl State {
             guard.dims_version = guard.dims_version.wrapping_add(1);
             guard.failed_pages.clear();
             guard.error = None;
+            self.pending_webtoon_scroll_page
+                .set((saved_page > 0).then_some(saved_page));
         }
         if let Some(tx) = &self.reader_tx {
             let _ = tx.send(ReaderCmd::Open(path));
@@ -881,6 +963,8 @@ impl State {
         self.reading = false;
         self.bookmarks_drawer_open = false;
         self.reader_menu = None;
+        self.pending_webtoon_scroll_page.set(None);
+        self.vim.clear_pending();
         self.flush_save();
     }
 
@@ -925,6 +1009,9 @@ impl State {
                 return;
             }
             let target = page.min(out.page_count - 1);
+            if self.direction == ReadingDirection::VerticalScroll {
+                self.pending_webtoon_scroll_page.set(Some(target));
+            }
             if target == out.current_page {
                 return;
             }
@@ -955,6 +1042,7 @@ impl State {
                 let entry = self.progress_meta.entry(path).or_default();
                 entry.last_page = target;
                 entry.last_read_epoch_secs = now_epoch_secs();
+                self.progress_version = self.progress_version.wrapping_add(1);
                 self.schedule_save();
             }
         }
@@ -1024,20 +1112,18 @@ impl State {
                 && !self.reduced_motion.load(Ordering::Relaxed)
             {
                 let rtl = self.direction == ReadingDirection::RightToLeft;
-                let dir = match (forward, rtl) {
+                self.slide_dir = match (forward, rtl) {
                     (true, true) | (false, false) => 1.0,
                     (true, false) | (false, true) => -1.0,
                 };
-                // Interruptible time-based slide (140 ms fresh, 90 ms mid-slide interrupt).
-                let interrupted = self.slide_started.is_some();
-                self.slide_dir = dir;
-                self.slide_duration = Duration::from_millis(if interrupted { 90 } else { 140 });
-                self.slide_started = Some(Instant::now());
+            } else {
+                self.slide_dir = 0.0;
             }
             if !self.incognito {
                 let entry = self.progress_meta.entry(path).or_default();
                 entry.last_page = next;
                 entry.last_read_epoch_secs = now_epoch_secs();
+                self.progress_version = self.progress_version.wrapping_add(1);
                 self.schedule_save();
             }
         }
@@ -1087,6 +1173,7 @@ impl State {
         if read {
             meta.last_read_epoch_secs = now_epoch_secs();
         }
+        self.progress_version = self.progress_version.wrapping_add(1);
         self.schedule_save();
     }
 
@@ -1097,6 +1184,7 @@ impl State {
         }
         self.selected_paths.remove(path);
         self.progress_meta.remove(path);
+        self.progress_version = self.progress_version.wrapping_add(1);
         self.bookmarks_by_path.remove(path);
         self.spread_overrides_by_path.remove(path);
         self.series_overrides_by_path.remove(path);

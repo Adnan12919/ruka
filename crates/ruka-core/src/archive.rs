@@ -153,83 +153,6 @@ fn read_bounded_bytes<R: Read>(
     Ok(buf)
 }
 
-/// Probe `(width, height)` from encoded PNG or JPEG header bytes without full decoding.
-pub fn probe_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    // PNG: 8-byte signature + IHDR chunk (length 13, "IHDR", big-endian width/height).
-    const PNG_SIG: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
-    if bytes.len() >= 24 && bytes[0..8] == PNG_SIG && &bytes[12..16] == b"IHDR" {
-        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-        return (w > 0 && h > 0).then_some((w, h));
-    }
-
-    // JPEG: SOI (FF D8), walk markers until SOF0..SOF3/SOF5..SOF7/SOF9..SOF11/SOF13..SOF15.
-    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
-        let mut i = 2;
-        while i + 3 < bytes.len() {
-            if bytes[i] != 0xFF {
-                i += 1;
-                continue;
-            }
-            while i < bytes.len() && bytes[i] == 0xFF {
-                i += 1;
-            }
-            if i >= bytes.len() {
-                break;
-            }
-            let marker = bytes[i];
-            i += 1;
-            if marker == 0xD9 || marker == 0xDA {
-                break;
-            }
-            if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
-                continue;
-            }
-            if i + 2 > bytes.len() {
-                break;
-            }
-            let len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
-            if len < 2 || i + len > bytes.len() {
-                break;
-            }
-            let is_sof = matches!(
-                marker,
-                0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
-            );
-            if is_sof && len >= 7 {
-                let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
-                let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
-                return (w > 0 && h > 0).then_some((w, h));
-            }
-            i += len;
-        }
-    }
-    // WebP: "RIFF" <size:u32> "WEBP" followed by VP8 / VP8L / VP8X chunk.
-    if bytes.len() >= 30 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        let chunk = &bytes[12..16];
-        if chunk == b"VP8X" && bytes.len() >= 30 {
-            let w = 1 + u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0]);
-            let h = 1 + u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0]);
-            return (w > 0 && h > 0).then_some((w, h));
-        }
-        if chunk == b"VP8L" && bytes.len() >= 25 && bytes[20] == 0x2F {
-            let b0 = bytes[21] as u32;
-            let b1 = bytes[22] as u32;
-            let b2 = bytes[23] as u32;
-            let b3 = bytes[24] as u32;
-            let w = 1 + (b0 | ((b1 & 0x3F) << 8));
-            let h = 1 + ((b1 >> 6) | (b2 << 2) | ((b3 & 0x0F) << 10));
-            return (w > 0 && h > 0).then_some((w, h));
-        }
-        if chunk == b"VP8 " && bytes.len() >= 30 && bytes[23..26] == [0x9D, 0x01, 0x2A] {
-            let w = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF) as u32;
-            let h = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF) as u32;
-            return (w > 0 && h > 0).then_some((w, h));
-        }
-    }
-    None
-}
-
 fn is_ignored_entry(name: &str) -> bool {
     name.contains('\0')
         || name.starts_with('/')
@@ -292,23 +215,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn probes_png_and_jpeg_dimensions_without_full_decode() {
-        const PNG_1X1: &[u8] = &[
-            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
-            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-        ];
-        assert_eq!(probe_image_dimensions(PNG_1X1), Some((1, 1)));
-
-        // Minimal JPEG SOI + SOF0 segment declaring 640x480.
-        const JPEG_640X480: &[u8] = &[
-            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x01, 0xE0, 0x02, 0x80, 0x01, 0x01, 0x11,
-            0x00,
-        ];
-        assert_eq!(probe_image_dimensions(JPEG_640X480), Some((640, 480)));
-        assert_eq!(probe_image_dimensions(b"not an image"), None);
-    }
     use std::io::{Cursor, Write};
     use zip::write::SimpleFileOptions;
     use zip::ZipWriter;

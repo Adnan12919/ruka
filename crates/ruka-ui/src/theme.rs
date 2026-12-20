@@ -175,14 +175,18 @@ pub const fn surface_alpha(dark: bool) -> SurfaceAlpha {
     }
 }
 
+/// Returns `true` when `color` has dark perceptual luminance (`< 0.5`).
+pub fn is_color_dark(color: Color) -> bool {
+    (0.299 * color.r + 0.587 * color.g + 0.114 * color.b) < 0.5
+}
+
 /// Resolve the active reader canvas backdrop color from `ReaderBackdrop` and the active `Kit`.
 /// Applies translucent frosted alpha whenever transparency/blur is enabled so the compositor
 /// blur (`ext_background_effect_v1`) shows through reader margins as well.
 pub fn backdrop_color(backdrop: ReaderBackdrop, k: &Kit) -> Color {
     let base = backdrop.rgba().map_or(k.c.bg_deep, to_color);
     if k.metrics.popup_backdrop.is_some() {
-        let dark = k.c.bg_base.r < 0.5 && k.c.bg_base.g < 0.5 && k.c.bg_base.b < 0.5;
-        base.alpha(surface_alpha(dark).reader)
+        base.alpha(surface_alpha(is_color_dark(k.c.bg_base)).reader)
     } else {
         base.alpha(1.0)
     }
@@ -248,6 +252,31 @@ pub fn ruka_kit(
         kit = kit.increased_contrast();
     }
     kit.legible_text()
+}
+
+/// Build the frosted-glass variant of `k` for secondary surfaces (Settings, dialogs, modals, drawers)
+/// using the canonical `surface_alpha` hierarchy when transparency/blur is enabled, or solid
+/// surfaces when reduced transparency is active.
+/// Leaves `layer_02`/`layer_03` untouched because `Kit::neutral` defines them as low-alpha overlay tints.
+pub fn glass_modal_kit(k: &Kit) -> Kit {
+    let mut out = k.clone();
+    if k.metrics.popup_backdrop.is_some() {
+        let dark = is_color_dark(k.c.bg_base);
+        let a = surface_alpha(dark);
+        let float_base = out.c.layer_01;
+        out.c.bg_deep = out.c.bg_deep.alpha(a.sidebar);
+        out.c.bg_base = out.c.bg_base.alpha(a.content);
+        out.c.page = out.c.page.alpha(a.content);
+        out.c.layer_01 = out.c.layer_01.alpha(a.modal);
+        out.c.surface_float = float_base.alpha(a.float);
+    } else {
+        out.c.bg_base = out.c.bg_base.alpha(1.0);
+        out.c.bg_deep = out.c.bg_deep.alpha(1.0);
+        out.c.page = out.c.page.alpha(1.0);
+        out.c.layer_01 = out.c.layer_01.alpha(1.0);
+        out.c.surface_float = out.c.layer_01;
+    }
+    out
 }
 
 #[cfg(test)]
