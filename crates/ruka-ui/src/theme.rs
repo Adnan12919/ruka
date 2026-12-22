@@ -55,10 +55,6 @@ impl CardRounding {
             },
         }
     }
-
-    pub fn radius(self, k: &Kit) -> f32 {
-        k.radius.md
-    }
 }
 
 fn to_color(rgba: [u8; 4]) -> Color {
@@ -110,9 +106,22 @@ fn apply_palette(kit: &mut Kit, p: &ThemePalette) {
     if let Some(c) = p.accent {
         let color = to_color(c);
         kit.c.bg_accent = color;
+        kit.c.bg_icon_button_contrast = color;
         kit.c.text_accent = color;
         kit.c.icon_accent = color;
         kit.c.border_focus = color;
+        kit.c.border_active = color;
+        // Automatically ensure crisp ink contrast on `Submit` buttons & active pills
+        // when the theme does not specify an explicit `accent_fg`.
+        if p.accent_fg.is_none() {
+            let ink = if is_color_dark(color) {
+                Color::srgba_u8(255, 255, 255, 255)
+            } else {
+                Color::srgba_u8(16, 16, 20, 255)
+            };
+            kit.c.submit_fg = ink;
+            kit.c.submit_icon = ink;
+        }
     }
     if let Some(c) = p.accent_fg {
         let color = to_color(c);
@@ -155,22 +164,22 @@ pub struct SurfaceAlpha {
 pub const fn surface_alpha(dark: bool) -> SurfaceAlpha {
     if dark {
         SurfaceAlpha {
-            sidebar: 0.62,
-            // Composited over `bg_deep` (0.62) inside `SplitView`, 0.68 yields ~0.88 effective
-            // opacity while keeping sidebar header, body, toolbar, and main pane seamless.
-            content: 0.68,
-            modal: 0.86,
-            float: 0.82,
-            reader: 0.84,
+            sidebar: 0.48,
+            // Composited over `bg_deep` (0.48) inside `SplitView`, 0.54 yields ~0.76 effective
+            // opacity — classy frosted glass while keeping sidebar and main pane clearly layered.
+            content: 0.54,
+            modal: 0.72,
+            float: 0.68,
+            reader: 0.70,
         }
     } else {
         SurfaceAlpha {
-            sidebar: 0.68,
-            // Composited over `bg_deep` (0.68) inside `SplitView`, 0.72 yields ~0.91 effective.
-            content: 0.72,
-            modal: 0.88,
-            float: 0.84,
-            reader: 0.86,
+            sidebar: 0.54,
+            // Composited over `bg_deep` (0.54) inside `SplitView`, 0.58 yields ~0.81 effective.
+            content: 0.58,
+            modal: 0.74,
+            float: 0.70,
+            reader: 0.72,
         }
     }
 }
@@ -194,15 +203,17 @@ pub fn backdrop_color(backdrop: ReaderBackdrop, k: &Kit) -> Color {
 
 /// Build Ruka's unified `Kit` for light or dark appearance, optionally applying a built-in
 /// or custom theme override, while respecting system text scale, corner rounding,
-/// compositor blur (`ext_background_effect_v1` / macOS vibrancy), and reduced transparency.
+/// touch-control sizing, compositor blur (`ext_background_effect_v1` / macOS vibrancy),
+/// increased contrast, and reduced transparency.
 #[allow(clippy::too_many_arguments)]
 pub fn ruka_kit(
     dark: bool,
     system_text_scale: f32,
     rounding: CardRounding,
-    _compositor_blur: bool,
+    compositor_blur: bool,
     reduced_transparency: bool,
     increased_contrast: bool,
+    touch_controls: bool,
     builtin: Option<&BuiltinTheme>,
     custom: Option<&CustomTheme>,
 ) -> Kit {
@@ -214,18 +225,30 @@ pub fn ruka_kit(
         apply_palette(&mut kit, &builtin_to_palette(preset.variant(resolved_dark)));
     }
     kit.radius = rounding.kit_radius();
-    // Generous, crisp icon sizing across every toolbar, sidebar, library, and Settings button.
+    // Generous libadwaita-inspired touch targets when `cx.touch_controls()` is active;
+    // balanced, comfortable pointer sizing otherwise.
     let ib = |size, radius, icon| IconButtonMetrics { size, radius, icon };
-    kit.metrics.icon_button = Some(BySize {
-        mini: ib(22.0, kit.radius.sm, 14.0),
-        small: ib(26.0, kit.radius.sm, 16.0),
-        regular: ib(32.0, kit.radius.md, 18.0),
-        large: ib(36.0, kit.radius.md, 20.0),
-        extra_large: ib(42.0, kit.radius.lg, 22.0),
+    kit.metrics.icon_button = Some(if touch_controls {
+        BySize {
+            mini: ib(32.0, kit.radius.sm, 16.0),
+            small: ib(38.0, kit.radius.md, 19.0),
+            regular: ib(44.0, kit.radius.md, 21.0),
+            large: ib(48.0, kit.radius.lg, 23.0),
+            extra_large: ib(52.0, kit.radius.lg, 25.0),
+        }
+    } else {
+        BySize {
+            mini: ib(24.0, kit.radius.sm, 14.0),
+            small: ib(30.0, kit.radius.sm, 16.0),
+            regular: ib(36.0, kit.radius.md, 18.0),
+            large: ib(40.0, kit.radius.md, 20.0),
+            extra_large: ib(46.0, kit.radius.lg, 22.0),
+        }
     });
     if !reduced_transparency {
         let a = surface_alpha(resolved_dark);
-        kit.metrics.popup_backdrop = Some(PopupBackdrop::frosted(20.0, a.float));
+        let blur_sigma = if compositor_blur { 20.0 } else { 14.0 };
+        kit.metrics.popup_backdrop = Some(PopupBackdrop::frosted(blur_sigma, a.float));
         // Distinct layered glass hierarchy:
         // - Sidebars (`bg_deep`) are more translucent so the wallpaper/windows glow through.
         // - Main content panes (`bg_base`, `page`) are noticeably more opaque for crisp contrast.
@@ -254,31 +277,6 @@ pub fn ruka_kit(
     kit.legible_text()
 }
 
-/// Build the frosted-glass variant of `k` for secondary surfaces (Settings, dialogs, modals, drawers)
-/// using the canonical `surface_alpha` hierarchy when transparency/blur is enabled, or solid
-/// surfaces when reduced transparency is active.
-/// Leaves `layer_02`/`layer_03` untouched because `Kit::neutral` defines them as low-alpha overlay tints.
-pub fn glass_modal_kit(k: &Kit) -> Kit {
-    let mut out = k.clone();
-    if k.metrics.popup_backdrop.is_some() {
-        let dark = is_color_dark(k.c.bg_base);
-        let a = surface_alpha(dark);
-        let float_base = out.c.layer_01;
-        out.c.bg_deep = out.c.bg_deep.alpha(a.sidebar);
-        out.c.bg_base = out.c.bg_base.alpha(a.content);
-        out.c.page = out.c.page.alpha(a.content);
-        out.c.layer_01 = out.c.layer_01.alpha(a.modal);
-        out.c.surface_float = float_base.alpha(a.float);
-    } else {
-        out.c.bg_base = out.c.bg_base.alpha(1.0);
-        out.c.bg_deep = out.c.bg_deep.alpha(1.0);
-        out.c.page = out.c.page.alpha(1.0);
-        out.c.layer_01 = out.c.layer_01.alpha(1.0);
-        out.c.surface_float = out.c.layer_01;
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,7 +284,7 @@ mod tests {
 
     #[test]
     fn ruka_kit_configures_layered_blur_and_respects_reduced_transparency() {
-        let frosted = ruka_kit(true, 1.0, CardRounding::Slightly, true, false, false, None, None);
+        let frosted = ruka_kit(true, 1.0, CardRounding::Slightly, true, false, false, false, None, None);
         assert!(frosted.metrics.popup_backdrop.is_some());
         assert!(frosted.c.bg_deep.a < frosted.c.bg_base.a);
         assert!(frosted.c.bg_base.a < 1.0);
@@ -298,29 +296,35 @@ mod tests {
         assert!(backdrop_color(ReaderBackdrop::PureBlack, &frosted).a < 1.0);
         assert!(backdrop_color(ReaderBackdrop::MatchTheme, &frosted).a < 1.0);
 
-        let light_frosted = ruka_kit(false, 1.0, CardRounding::Slightly, true, false, false, None, None);
+        let light_frosted = ruka_kit(false, 1.0, CardRounding::Slightly, true, false, false, false, None, None);
         assert!(light_frosted.c.bg_deep.a < light_frosted.c.bg_base.a);
         assert!(backdrop_color(ReaderBackdrop::Paper, &light_frosted).a < 1.0);
 
-        let reduced = ruka_kit(true, 1.0, CardRounding::Slightly, true, true, false, None, None);
+        let reduced = ruka_kit(true, 1.0, CardRounding::Slightly, true, true, false, false, None, None);
         assert!(reduced.metrics.popup_backdrop.is_none());
         assert_eq!(reduced.c.bg_base.a, 1.0);
         assert_eq!(reduced.c.bg_deep.a, 1.0);
         assert_eq!(reduced.c.layer_01.a, 1.0);
         assert_eq!(backdrop_color(ReaderBackdrop::PureBlack, &reduced).a, 1.0);
+
+        let touch = ruka_kit(true, 1.0, CardRounding::Slightly, false, true, false, true, None, None);
+        assert!(
+            touch.metrics.icon_button.expect("touch metrics").regular.size
+                > reduced.metrics.icon_button.expect("pointer metrics").regular.size
+        );
     }
 
     #[test]
     fn builtin_preset_and_backdrop_apply_cleanly() {
         let nord = find_builtin_theme("nord");
-        let nord_dark = ruka_kit(true, 1.0, CardRounding::Slightly, false, true, false, Some(nord), None);
+        let nord_dark = ruka_kit(true, 1.0, CardRounding::Slightly, false, true, false, false, Some(nord), None);
         assert_eq!(nord_dark.c.bg_accent, to_color([0x88, 0xc0, 0xd0, 0xff]));
-        let nord_light = ruka_kit(false, 1.0, CardRounding::Slightly, false, true, false, Some(nord), None);
+        let nord_light = ruka_kit(false, 1.0, CardRounding::Slightly, false, true, false, false, Some(nord), None);
         assert_eq!(nord_light.c.bg_accent, to_color([0x5e, 0x81, 0xac, 0xff]));
 
         let gruvbox = find_builtin_theme("gruvbox-material");
-        let gb_light = ruka_kit(false, 1.0, CardRounding::Slightly, false, true, false, Some(gruvbox), None);
-        let gb_dark = ruka_kit(true, 1.0, CardRounding::Slightly, false, true, false, Some(gruvbox), None);
+        let gb_light = ruka_kit(false, 1.0, CardRounding::Slightly, false, true, false, false, Some(gruvbox), None);
+        let gb_dark = ruka_kit(true, 1.0, CardRounding::Slightly, false, true, false, false, Some(gruvbox), None);
         assert_eq!(gb_light.c.bg_base, to_color([0xfb, 0xf1, 0xc7, 0xff]));
         assert_eq!(gb_dark.c.bg_base, to_color([0x28, 0x28, 0x28, 0xff]));
 

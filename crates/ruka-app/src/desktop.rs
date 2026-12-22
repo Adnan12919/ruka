@@ -1,7 +1,6 @@
 //! Explicit CLI argument parsing and opt-in XDG desktop entry installation.
 //! No desktop or icon files are ever written unsolicited on normal app launch.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Parsed command-line options for Ruka.
@@ -50,9 +49,25 @@ fn xdg_data_home() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("ruka-share"))
 }
 
+/// Escape a path for use inside a quoted freedesktop Desktop Entry `Exec=` value.
+fn escape_desktop_exec_arg(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '"' | '`' | '$' | '\\' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Build the freedesktop `.desktop` entry contents pointing to `exec_path`.
 pub fn desktop_entry_content(exec_path: &Path) -> String {
-    let exec = exec_path.to_string_lossy();
+    let exec = escape_desktop_exec_arg(&exec_path.to_string_lossy());
     format!(
         "[Desktop Entry]\n\
 Type=Application\n\
@@ -69,18 +84,16 @@ MimeType=application/vnd.comicbook+zip;application/x-cbz;\n"
 /// Install Ruka's `.desktop` entry explicitly into `$XDG_DATA_HOME/applications/ruka.desktop`.
 pub fn install_desktop_entry(exec_path: &Path) -> std::io::Result<PathBuf> {
     let apps_dir = xdg_data_home().join("applications");
-    fs::create_dir_all(&apps_dir)?;
     let target = apps_dir.join("ruka.desktop");
-    fs::write(&target, desktop_entry_content(exec_path))?;
+    rune_core::fs::write_atomic(&target, desktop_entry_content(exec_path).as_bytes())?;
     Ok(target)
 }
 
 /// Install Ruka's scalable SVG icon explicitly into `$XDG_DATA_HOME/icons/hicolor/scalable/apps/ruka.svg`.
 pub fn install_desktop_icon() -> std::io::Result<PathBuf> {
     let icon_dir = xdg_data_home().join("icons/hicolor/scalable/apps");
-    fs::create_dir_all(&icon_dir)?;
     let target = icon_dir.join("ruka.svg");
-    fs::write(&target, RUKA_ICON_SVG)?;
+    rune_core::fs::write_atomic(&target, RUKA_ICON_SVG.as_bytes())?;
     Ok(target)
 }
 

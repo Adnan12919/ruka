@@ -24,7 +24,7 @@ fn is_cbz_path(path: &Path) -> bool {
 pub struct FsWatcherService {
     watcher: Watcher,
     watched_folders: HashSet<PathBuf>,
-    themes_file: PathBuf,
+    themes_parent_canon: Option<PathBuf>,
 }
 
 impl FsWatcherService {
@@ -37,9 +37,13 @@ impl FsWatcherService {
     ) -> Option<Self> {
         let watched_theme = std::fs::canonicalize(&themes_file).unwrap_or_else(|_| themes_file.clone());
         let watched_theme_name = watched_theme.file_name().map(std::ffi::OsStr::to_os_string);
+        let themes_parent_canon = themes_file
+            .parent()
+            .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
         let mut watcher = Watcher::new(move |res| {
             let Ok(ev) = res else { return };
-            let mut changed_cbz = Vec::new();
+            let mut created_cbz = Vec::new();
+            let mut modified_cbz = Vec::new();
             let mut removed_cbz = Vec::new();
             let mut theme_touched = false;
 
@@ -55,7 +59,8 @@ impl FsWatcherService {
                 if is_cbz_path(&path) {
                     match ev.kind {
                         EventKind::Remove => removed_cbz.push(path),
-                        EventKind::Create | EventKind::Modify => changed_cbz.push(path),
+                        EventKind::Modify => modified_cbz.push(path),
+                        EventKind::Create => created_cbz.push(path),
                         _ => {}
                     }
                 }
@@ -71,19 +76,28 @@ impl FsWatcherService {
                 let mut any = false;
                 for path in removed_cbz {
                     if !path.exists() {
-                        guard.library.remove_by_path(&path);
+                        // Preserve library entry, metadata, and progress; mark missing so atomic
+                        // renames or temporary unmounts never silently destroy user data.
                         guard.covers.remove(&path);
-                        guard.missing_paths.insert(path);
-                        any = true;
+                        guard.cover_lru.retain(|p| p != &path);
+                        if guard.missing_paths.insert(path) {
+                            any = true;
+                        }
                     }
                 }
                 if any {
                     waker();
                 }
             }
-            let existing: Vec<PathBuf> = changed_cbz.into_iter().filter(|p| p.exists()).collect();
-            if !existing.is_empty() {
-                let _ = import_tx.send(ImportCmd::ImportFiles(existing));
+            let existing_created: Vec<PathBuf> =
+                created_cbz.into_iter().filter(|p| p.exists()).collect();
+            if !existing_created.is_empty() {
+                let _ = import_tx.send(ImportCmd::ImportFiles(existing_created));
+            }
+            let existing_modified: Vec<PathBuf> =
+                modified_cbz.into_iter().filter(|p| p.exists()).collect();
+            if !existing_modified.is_empty() {
+                let _ = import_tx.send(ImportCmd::ReindexFiles(existing_modified));
             }
         })
         .ok()?;
@@ -95,7 +109,7 @@ impl FsWatcherService {
         Some(Self {
             watcher,
             watched_folders: HashSet::new(),
-            themes_file,
+            themes_parent_canon,
         })
     }
 
@@ -113,7 +127,8 @@ impl FsWatcherService {
             .cloned()
             .collect();
         for dir in to_remove {
-            if self.themes_file.parent() != Some(dir.as_path()) {
+            let dir_canon = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            if self.themes_parent_canon.as_deref() != Some(dir_canon.as_path()) {
                 let _ = self.watcher.unwatch(&dir);
             }
             self.watched_folders.remove(&dir);

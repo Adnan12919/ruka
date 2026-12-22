@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use crate::input::InputMode;
 use crate::library::{CardSize, LibraryEntry, LibraryFilter, SortBy};
 use crate::reader::{FitMode, ReadingDirection, SpreadOverride};
+use crate::security::AppLockConfig;
 use crate::themes::ReaderBackdrop;
+use crate::tracker::{PendingTrackerUpdate, SeriesTrackerBinding};
 
 /// Current on-disk state schema version.
 pub const STATE_VERSION: u32 = 1;
@@ -99,6 +101,9 @@ pub struct PersistedSettings {
     pub watch_folders: bool,
     pub webtoon_padding: f32,
     pub spread_ratio_threshold: f32,
+    pub app_lock: Option<AppLockConfig>,
+    pub anilist_client_id: String,
+    pub auto_hide_toolbar: bool,
 }
 
 impl Default for PersistedSettings {
@@ -114,7 +119,7 @@ impl Default for PersistedSettings {
             remember_zoom: false,
             zoom_level: 1.0,
             webtoon_gapless: true,
-            group_series: false,
+            group_series: true,
             card_size: CardSize::default(),
             sort_by: SortBy::Title,
             library_filter: LibraryFilter::All,
@@ -126,6 +131,9 @@ impl Default for PersistedSettings {
             watch_folders: true,
             webtoon_padding: 0.0,
             spread_ratio_threshold: crate::reader::DEFAULT_SPREAD_RATIO_THRESHOLD,
+            app_lock: None,
+            anilist_client_id: String::new(),
+            auto_hide_toolbar: false,
         }
     }
 }
@@ -137,6 +145,7 @@ pub struct BookProgress {
     pub last_page: usize,
     pub last_read_epoch_secs: u64,
     pub date_added_epoch_secs: u64,
+    pub started_at_epoch_secs: u64,
 }
 
 /// Complete persisted application state.
@@ -152,6 +161,8 @@ pub struct PersistedState {
     pub spread_overrides: HashMap<PathBuf, HashMap<usize, SpreadOverride>>,
     pub series_overrides: HashMap<PathBuf, String>,
     pub marks: HashMap<PathBuf, HashMap<char, usize>>,
+    pub tracker_bindings: HashMap<String, SeriesTrackerBinding>,
+    pub tracker_queue: Vec<PendingTrackerUpdate>,
 }
 
 impl Default for PersistedState {
@@ -166,6 +177,8 @@ impl Default for PersistedState {
             spread_overrides: HashMap::new(),
             series_overrides: HashMap::new(),
             marks: HashMap::new(),
+            tracker_bindings: HashMap::new(),
+            tracker_queue: Vec::new(),
         }
     }
 }

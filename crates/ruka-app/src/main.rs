@@ -6,6 +6,7 @@ mod desktop;
 mod dialogs;
 mod keybindings;
 mod state;
+mod tracker_worker;
 mod views;
 mod watcher;
 mod workers;
@@ -22,23 +23,28 @@ use ruka_core::persistence::{SaveWorker, ThemeMode, default_state_path, load_sta
 use ruka_core::reader::{FitMode, ReadingDirection};
 use ruka_core::themes::{ensure_starter_themes_file, load_custom_themes, themes_toml_path};
 use ruka_ui::icons;
-use ruka_ui::primitives::{action_icon_button, apply_surface_material, frost_new_overlays};
-use ruka_ui::shell::{NavSection, build_shell};
-use ruka_ui::theme::{glass_modal_kit, ruka_kit};
+use ruka_ui::primitives::{
+    action_icon_button, add_folder_dialog_options, apply_frost, apply_surface_material,
+    frost_new_overlays, ghost_icon_button, import_cbz_dialog_options,
+};
+use ruka_ui::shell::{NavSection, RukaSidebarSection, build_shell, ruka_sidebar_row};
+use ruka_ui::theme::ruka_kit;
 use rune::{
-    AppSpec, Cx, El, GpuBudget, ImageCache, Tx, Waker, WindowBackdrop, col, el, text,
+    AppSpec, Cx, El, GpuBudget, ImageCache, Tx, Waker, WindowBackdrop, col, el, icon, row, text,
 };
 use rune_kit::shell::Toolbar;
-use rune_kit::{IconButton, Select, SelectOption, Toast, ToastRegion};
+use rune_kit::{Button, ButtonVariant, Select, SelectOption, Toast};
 
 use crate::desktop::{install_desktop_entry, install_desktop_icon, parse_cli_args};
 use crate::dialogs::{
-    bookmarks_drawer_modal, confirm_modal, details_modal, help_modal, properties_modal,
-    series_dialog_modal, settings_modal, vim_command_bar,
+    bookmarks_drawer_modal, confirm_modal, details_modal, help_modal, link_tracker_modal,
+    lock_screen_overlay, properties_modal, series_dialog_modal, settings_modal, vim_command_bar,
 };
 use crate::keybindings::on_key;
 use crate::state::{ImportCmd, ReaderCmd, State};
-use crate::views::library::{continue_reading_view, library_view};
+use crate::tracker_worker::{TrackerCmd, spawn_tracker_worker};
+use crate::views::anilist::anilist_hub_view;
+use crate::views::library::{continue_reading_view, library_view, render_library_overlays};
 use crate::views::reader::reader_view;
 use crate::watcher::FsWatcherService;
 use crate::workers::{spawn_import_pool, spawn_reader_worker};
@@ -53,6 +59,16 @@ fn setup(s: &mut State, waker: Waker) {
     s.series_overrides_by_path = persisted.series_overrides;
     s.marks_by_path = persisted.marks;
     s.progress_meta = persisted.progress;
+    s.tracker_bindings = persisted.tracker_bindings;
+    s.tracker_queue = persisted.tracker_queue;
+    if s.app_lock.is_some() {
+        s.app_locked = true;
+    }
+    s.anilist_connected =
+        ruka_core::tracker::load_tracker_token(ruka_core::tracker::TrackerProviderKind::AniList)
+            .ok()
+            .flatten()
+            .is_some();
 
     let cli = parse_cli_args(std::env::args());
     if cli.force_vim {
@@ -101,8 +117,10 @@ fn setup(s: &mut State, waker: Waker) {
 
     let (reader_tx, reader_rx) = mpsc::channel::<ReaderCmd>();
     let (import_tx, import_rx) = mpsc::channel::<ImportCmd>();
+    let (tracker_tx, tracker_rx) = mpsc::channel::<TrackerCmd>();
     let out = s.out.clone();
     s.reader_tx = Some(reader_tx);
+    s.tracker_tx = Some(tracker_tx);
     if !cover_paths.is_empty() {
         let _ = import_tx.send(ImportCmd::ImportFiles(cover_paths));
     }
@@ -113,11 +131,35 @@ fn setup(s: &mut State, waker: Waker) {
     spawn_import_pool(import_rx, cache.clone(), out.clone(), waker.clone());
     spawn_reader_worker(
         reader_rx,
-        cache,
+        cache.clone(),
         out.clone(),
         s.incognito_flag.clone(),
         waker.clone(),
     );
+    let initial_meta_cache = s.hydrate_anilist_cache();
+    spawn_tracker_worker(
+        tracker_rx,
+        cache,
+        initial_meta_cache.clone(),
+        out.clone(),
+        waker.clone(),
+    );
+    if let Some(tx) = &s.tracker_tx {
+        let _ = tx.send(TrackerCmd::HydrateCachedCovers);
+    }
+    if s.anilist_connected {
+        let now = ruka_core::persistence::now_epoch_secs();
+        let viewer_stale = initial_meta_cache
+            .viewer
+            .as_ref()
+            .is_none_or(|e| e.is_stale(now));
+        if viewer_stale {
+            s.request_anilist_viewer();
+        }
+        if !s.tracker_queue.is_empty() {
+            s.flush_tracker_queue();
+        }
+    }
 
     s.watcher = FsWatcherService::start(
         themes_path,
@@ -134,6 +176,7 @@ fn setup(s: &mut State, waker: Waker) {
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
+    cx.press_cursor(rune::Cursor::Pointer);
     let (vw, vh) = cx.unoccluded_viewport_size();
     let reduced_motion = cx.system_reduced_motion();
     s.viewport_narrow.store(vw < vh, Ordering::Relaxed);
@@ -148,6 +191,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let compositor_blur = s.transparency_blur && cx.window_backdrop_supported(WindowBackdrop::Blur);
     let reduced_transparency = !s.transparency_blur || cx.system_reduced_transparency();
     let increased_contrast = cx.system_increased_contrast();
+    let touch_controls = cx.touch_controls();
     let text_scale = cx.system_text_scale();
     let rounding = s.card_rounding.index() as u8;
     let kits = {
@@ -162,6 +206,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     && ck.compositor_blur == compositor_blur
                     && ck.reduced_transparency == reduced_transparency
                     && ck.increased_contrast == increased_contrast
+                    && ck.touch_controls == touch_controls
                     && ck.builtin_theme == s.builtin_theme
                     && ck.custom_theme == s.custom_theme
                     && ck.custom_themes_gen == s.custom_themes_gen
@@ -177,16 +222,15 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     compositor_blur,
                     reduced_transparency,
                     increased_contrast,
+                    touch_controls,
                     Some(s.active_builtin_theme()),
                     s.active_custom_theme(),
                 );
-                let glass = glass_modal_kit(&built);
-                let mut dialog = glass.clone();
+                let mut dialog = built.clone();
                 dialog.c.layer_01 = rune::Color::TRANSPARENT;
                 let neutral = rune_kit::Kit::neutral(dark);
                 let kits = crate::state::CachedKits {
                     main: Rc::new(built),
-                    glass: Rc::new(glass),
                     dialog: Rc::new(dialog),
                     neutral: Rc::new(neutral),
                 };
@@ -197,6 +241,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     compositor_blur,
                     reduced_transparency,
                     increased_contrast,
+                    touch_controls,
                     builtin_theme: s.builtin_theme.clone(),
                     custom_theme: s.custom_theme.clone(),
                     custom_themes_gen: s.custom_themes_gen,
@@ -207,6 +252,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         }
     };
     let k: &rune_kit::Kit = &kits.main;
+    if s.app_locked {
+        return lock_screen_overlay(s, k);
+    }
     let mut overlays = Vec::new();
     let out = s.out.lock().ok();
     let title = if s.reading {
@@ -216,7 +264,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         match s.shell.active {
             NavSection::ContinueReading => "Continue Reading",
-            NavSection::Library => s.selected_series.as_deref().unwrap_or("Library"),
+            NavSection::Library => "Library",
+            NavSection::AniList => "AniList",
         }
     };
 
@@ -225,10 +274,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         ReadingDirection::LeftToRight => &icons::DIR_LTR,
         ReadingDirection::VerticalScroll => &icons::VERTICAL_SCROLL,
     };
-    let dir_btn = IconButton::new(dir_icon)
+    let dir_btn = ghost_icon_button(dir_icon)
         .help(s.direction.label())
         .on_press(|s: &mut State| s.set_direction(s.direction.next()))
-        .build(&k);
+        .build(k);
 
     let spread_icon = if s.double_spread {
         &icons::SPREAD
@@ -246,22 +295,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             });
             s.schedule_save();
         })
-        .build(&k);
-
-    let settings_btn = action_icon_button(&icons::SETTINGS, Action::OpenSettings, s.input_mode)
-        .pressed(s.settings_open)
-        .on_press(|s: &mut State| {
-            s.settings_open = true;
-            if let Some(tx) = &s.import_tx {
-                let _ = tx.send(ImportCmd::RefreshStats);
-            }
-        })
-        .build(&k);
+        .build(k);
 
     let back_btn = action_icon_button(&icons::CHEVRON_LEFT, Action::ExitOrClose, s.input_mode)
         .help("Back to Library")
         .on_press(|st: &mut State| st.close_reader())
-        .build(&k);
+        .build(k);
 
     let is_full_screen = cx.is_full_screen();
     let mut toolbar = Toolbar::new().title(title);
@@ -294,20 +333,30 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     st.schedule_save();
                 }
             })
-            .build(&k, &mut overlays);
+            .build(k, &mut overlays);
 
         let bookmarked = out
             .as_ref()
             .is_some_and(|o| s.bookmarks.contains(&o.current_page));
-        let bm_btn = action_icon_button(&icons::BOOKMARK, Action::ToggleBookmark, s.input_mode)
+        let bm_icon = if bookmarked {
+            &icons::BOOKMARK_FILLED
+        } else {
+            &icons::BOOKMARK
+        };
+        let bm_btn = action_icon_button(bm_icon, Action::ToggleBookmark, s.input_mode)
             .pressed(bookmarked)
             .on_press(|st: &mut State| st.toggle_bookmark())
-            .build(&k);
+            .build(k);
 
-        let fs_btn = action_icon_button(&icons::FULLSCREEN, Action::ToggleFullscreen, s.input_mode)
+        let fs_icon = if is_full_screen {
+            &icons::FULLSCREEN_EXIT
+        } else {
+            &icons::FULLSCREEN
+        };
+        let fs_btn = action_icon_button(fs_icon, Action::ToggleFullscreen, s.input_mode)
             .pressed(is_full_screen)
             .on_press(|_: &mut State, tx: &mut Tx| tx.toggle_full_screen())
-            .build(&k);
+            .build(k);
 
         toolbar = toolbar.leading(back_btn);
         if let Some(o) = out.as_ref() {
@@ -325,6 +374,20 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         // Keep the reader toolbar minimal and uniform across all window widths.
         // Secondary actions (Bookmarks Drawer, Incognito, Reader Info) remain available via
         // keyboard shortcuts and the reader context menu.
+        if s.incognito {
+            toolbar = toolbar.trailing(
+                row()
+                    .px(8.0)
+                    .py(3.0)
+                    .gap(5.0)
+                    .center_y()
+                    .radius(999.0)
+                    .fill(k.c.layer_02)
+                    .border(1.0, k.c.border_base)
+                    .child(icon(&icons::EYE_OFF, 12.0).color(k.c.text_muted))
+                    .child(text("Incognito").font(k.ty.caption()).color(k.c.text_muted)),
+            );
+        }
         toolbar = toolbar
             .trailing(fit_select)
             .trailing(dir_btn)
@@ -332,7 +395,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .trailing(bm_btn)
             .trailing(fs_btn);
     }
-    let toolbar = toolbar.trailing(settings_btn);
+    let chrome = cx.chrome_insets();
+    let mut toolbar = toolbar;
+    if !s.reading && chrome.trailing > 0.0 {
+        toolbar = toolbar.trailing(el().w(chrome.trailing).h(1.0));
+    }
 
     let pane_w = if s.reading || !s.shell.sidebar.is_open() || s.shell.is_compact() {
         vw.max(320.0)
@@ -342,68 +409,690 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let pane_size = [pane_w, (vh - 48.0).max(240.0)];
 
     let main = if s.reading {
-        reader_view(s, out.as_deref(), pane_size, &k, &mut overlays)
+        reader_view(s, out.as_deref(), pane_size, k, &mut overlays)
     } else {
         match s.shell.active {
-            NavSection::ContinueReading => continue_reading_view(s, out.as_deref(), &k),
-            NavSection::Library => library_view(s, out.as_deref(), pane_w, &kits.main, &mut overlays),
+            NavSection::ContinueReading => continue_reading_view(s, out.as_deref(), pane_w, &kits.main),
+            NavSection::Library => library_view(s, out.as_deref(), pane_w, &kits.main),
+            NavSection::AniList => anilist_hub_view(s, out.as_deref(), pane_w, &kits.main),
         }
     };
 
     // Settings uses its own opaque, clipped SplitView dialog surface; skip full-screen
     // wrapper backdrop blur on dialogs so Light Mode never clips or bleeds through.
     settings_modal(s, out.as_deref(), [vw, vh], reduced_motion, &kits, &mut overlays);
-    help_modal(s, &kits.glass, &mut overlays);
-    bookmarks_drawer_modal(s, &kits.glass, &mut overlays);
-    series_dialog_modal(s, &kits.glass, &mut overlays);
-    details_modal(s, out.as_deref(), &kits.glass, &mut overlays);
-    properties_modal(s, out.as_deref(), &kits.glass, &mut overlays);
-    confirm_modal(s, &kits.glass, &mut overlays);
+    help_modal(s, k, &mut overlays);
+    bookmarks_drawer_modal(s, k, cx, &mut overlays);
+    series_dialog_modal(s, k, &mut overlays);
+    details_modal(s, out.as_deref(), k, &mut overlays);
+    properties_modal(s, out.as_deref(), k, &mut overlays);
+    link_tracker_modal(s, out.as_deref(), [vw, vh], &kits, &mut overlays);
+    confirm_modal(s, k, &mut overlays);
+    render_library_overlays(s, out.as_deref(), k, &mut overlays);
     let modal_start = overlays.len();
-    vim_command_bar(s, &k, &mut overlays);
-    if let Some(msg) = s.toast_msg.as_deref() {
-        let toast = Toast::new("ruka-toast", msg)
-            .on_close(|st: &mut State| st.toast_msg = None)
-            .build(&k);
-        overlays.push(ToastRegion::new().toast(toast).build(&k));
+    vim_command_bar(s, k, &mut overlays);
+    frost_new_overlays(&mut overlays, modal_start, k);
+
+    // Floating bottom-right notification stack: each rounded card owns its own frosted glass
+    // surface so backdrop blur never bleeds across an invisible full-screen wrapper.
+    if s.active_sync_prompt.is_some() || s.toast_msg.is_some() {
+        let mut stack = col().gap(10.0).items_end();
+        if let Some(prompt) = s.active_sync_prompt.as_ref() {
+            let unit_short = match prompt.update.sync_unit {
+                ruka_core::tracker::SyncUnit::Volume => "Vol.",
+                ruka_core::tracker::SyncUnit::Chapter => "Ch.",
+            };
+            let completed_suffix = if prompt.update.status
+                == ruka_core::tracker::TrackerMediaStatus::Completed
+            {
+                " · Completed"
+            } else {
+                ""
+            };
+            let subtitle = format!("{unit_short} {}{completed_suffix}", prompt.update.progress);
+            let sync_prompt = prompt.clone();
+            let progress = if s.sync_prompt_paused {
+                (s.sync_prompt_remaining.as_secs_f32() / 12.0).clamp(0.0, 1.0)
+            } else {
+                s.sync_prompt_until
+                    .map(|u| {
+                        (u.saturating_duration_since(Instant::now()).as_secs_f32() / 12.0)
+                            .clamp(0.0, 1.0)
+                    })
+                    .unwrap_or(1.0)
+            };
+
+            let avatar_img = out.as_deref().and_then(|o| o.anilist_avatar.as_ref());
+            let avatar_circle = el()
+                .size(38.0, 38.0)
+                .radius(19.0)
+                .continuous_corners()
+                .clip_rounded(19.0)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_muted)
+                .child(match avatar_img {
+                    Some(img) => ruka_ui::image_pipeline::cover_el(img),
+                    None => el()
+                        .w_full()
+                        .h_full()
+                        .center()
+                        .child(icon(&icons::ANILIST, 17.0).color(k.c.icon_base)),
+                });
+            // Tiny AniList badge tucked onto the avatar corner when a profile photo is present.
+            let avatar_stack = el()
+                .size(38.0, 38.0)
+                .shrink()
+                .child(avatar_circle)
+                .child(
+                    el()
+                        .pin(None, Some(-2.0), Some(-2.0), None)
+                        .size(16.0, 16.0)
+                        .radius(8.0)
+                        .fill(k.c.bg_accent)
+                        .border(1.5, k.c.surface_float)
+                        .center()
+                        .child(icon(&icons::ANILIST, 9.0).color(k.c.submit_fg)),
+                );
+
+            let close_btn = ghost_icon_button(&icons::CLOSE)
+                .control_size(rune_kit::ControlSize::Regular)
+                .help("Dismiss")
+                .on_press(|st: &mut State| st.dismiss_sync_prompt())
+                .build(k);
+
+            let skip_btn = Button::new("Skip")
+                .variant(ButtonVariant::Ghost)
+                .control_size(rune_kit::ControlSize::Regular)
+                .on_press(|st: &mut State| st.dismiss_sync_prompt())
+                .build(k);
+
+            let sync_btn = Button::new("Sync")
+                .icon(&icons::CHECK)
+                .variant(ButtonVariant::Submit)
+                .control_size(rune_kit::ControlSize::Regular)
+                .on_press(move |st: &mut State| {
+                    st.dismiss_sync_prompt();
+                    st.queue_and_flush_tracker_update(sync_prompt.update.clone());
+                    st.show_toast(format!(
+                        "Syncing \"{}\" to AniList…",
+                        sync_prompt.series_name
+                    ));
+                })
+                .build(k);
+
+            let header_row = row()
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .child(avatar_stack)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(&prompt.series_name)
+                                .font(k.ty.body_medium)
+                                .color(k.c.text_base),
+                        )
+                        .child(
+                            row()
+                                .gap(5.0)
+                                .center_y()
+                                .child(
+                                    text("AniList")
+                                        .font(k.ty.caption())
+                                        .color(k.c.text_muted),
+                                )
+                                .child(
+                                    text("·")
+                                        .font(k.ty.caption())
+                                        .color(k.c.text_muted),
+                                )
+                                .child(
+                                    text(subtitle)
+                                        .font(k.ty.caption())
+                                        .color(k.c.text_muted),
+                                ),
+                        ),
+                )
+                .child(close_btn);
+
+            let actions_row = row()
+                .w_full()
+                .gap(8.0)
+                .justify_end()
+                .center_y()
+                .child(skip_btn)
+                .child(sync_btn);
+
+            let card_body = col()
+                .w_full()
+                .px(14.0)
+                .pt(14.0)
+                .pb(12.0)
+                .gap(12.0)
+                .child(header_row)
+                .child(actions_row);
+
+            let card_w = (vw - 32.0).clamp(240.0, 320.0);
+            let countdown_bar = el()
+                .w_full()
+                .h(2.0)
+                .fill(k.c.border_muted)
+                .child(
+                    el()
+                        .w(card_w * progress)
+                        .h_full()
+                        .fill(k.c.bg_accent),
+                );
+
+            let card = col()
+                .key("ruka-sync-toast")
+                .w(card_w)
+                .radius(k.radius.lg)
+                .continuous_corners()
+                .clip_rounded(k.radius.lg)
+                .fill(k.c.surface_float)
+                .border(1.0, k.c.border_base)
+                .on_hover_change(|st: &mut State, hovered, _tx| {
+                    st.set_sync_prompt_paused(hovered);
+                })
+                .on_focus_within_change(|st: &mut State, focused, _tx| {
+                    st.set_sync_prompt_paused(focused);
+                })
+                .child(card_body)
+                .child(countdown_bar);
+            let card = k.elevate(apply_frost(card, k), &k.elevation.overlay);
+            stack = stack.child(card);
+        }
+        if let Some(msg) = s.toast_msg.as_deref() {
+            let toast = Toast::new("ruka-toast", msg)
+                .on_close(|st: &mut State| st.toast_msg = None)
+                .build(k);
+            stack = stack.child(apply_frost(toast, k));
+        }
+        overlays.push(
+            el()
+                .pin(None, Some(20.0), Some(20.0), None)
+                .child(stack),
+        );
     }
-    frost_new_overlays(&mut overlays, modal_start, &k);
 
     let root_view = if s.reading {
-        let inset = cx.titlebar_inset();
         let toolbar_el = if k.metrics.popup_backdrop.is_some() {
-            toolbar.material(rune::SystemMaterial::Popover).build(&k)
+            toolbar.material(rune::SystemMaterial::Popover).build(k)
         } else {
-            toolbar.build(&k)
+            toolbar.build(k)
         };
-        let header = if inset > 0.0 {
-            el().w_full().pl(inset).child(toolbar_el)
+        let mut header = el().w_full().window_drag().child(toolbar_el);
+        if chrome.leading > 0.0 {
+            header = header.pl(chrome.leading);
+        }
+        if chrome.trailing > 0.0 {
+            header = header.pr(chrome.trailing);
+        }
+        // Opt-in top bar auto-hide (OFF by default). Keep visible while hovered or when
+        // the Zoom & Fit popover (`fit_select`) is open; mark `.inert()` when hidden so
+        // clicks near the top edge pass straight through to the reader canvas.
+        let reader_root = if s.auto_hide_toolbar {
+            let show_bar = s.toolbar_hovered || s.fit_select.is_open();
+            let bar_shell = row()
+                .key("reader-toolbar-header")
+                .w_full()
+                .fill(k.c.surface_float)
+                .child(header)
+                .group_opacity(if show_bar { 1.0 } else { 0.0 }, 1.0)
+                .token_motion(k.motion.overlay);
+            let bar_shell = if show_bar {
+                bar_shell
+            } else {
+                bar_shell.inert()
+            };
+            let zone = col()
+                .key("reader-toolbar-zone")
+                .hover_group()
+                .on_hover_change(|st: &mut State, hovered, _tx| st.toolbar_hovered = hovered)
+                .w_full()
+                .h(52.0)
+                .justify_start()
+                .pin(Some(0.0), Some(0.0), Some(0.0), None)
+                .child(bar_shell);
+            overlays.insert(0, zone);
+            el().w_full().h_full().child(main)
         } else {
-            toolbar_el
+            col()
+                .w_full()
+                .h_full()
+                .child(header)
+                .child(el().w_full().grow(1.0).min_h(0.0).child(main))
         };
-        // Reader view paints its own single-layer translucent `backdrop_color` fill so
-        // `reader_root` stays unfilled and only requests compositor blur (`ext_background_effect_v1`).
-        let reader_root = col()
-            .w_full()
-            .h_full()
-            .child(header)
-            .child(el().w_full().grow(1.0).min_h(0.0).child(main));
-        apply_surface_material(reader_root, &k, rune::SystemMaterial::Sidebar)
+        apply_surface_material(reader_root, k, rune::SystemMaterial::Sidebar)
     } else {
+        let sidebar_footer = if s.anilist_connected {
+            out.as_deref()
+                .and_then(|o| o.anilist_viewer.as_ref().map(|v| (v, o.anilist_avatar.as_ref())))
+                .map(|(viewer, avatar)| {
+                    let avatar_el = el()
+                        .size(28.0, 28.0)
+                        .shrink()
+                        .radius(14.0)
+                        .continuous_corners()
+                        .clip_rounded(14.0)
+                        .fill(k.c.layer_02)
+                        .border(1.0, k.c.border_muted)
+                        .child(match avatar {
+                            Some(img) => ruka_ui::image_pipeline::cover_el(img),
+                            None => el()
+                                .w_full()
+                                .h_full()
+                                .center()
+                                .child(icon(&icons::ANILIST, 13.0).color(k.c.icon_faint)),
+                        });
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press(|app: &mut State| {
+                            app.settings_open = true;
+                            app.settings_tab = crate::state::SettingsTab::Trackers;
+                        })
+                        .child(avatar_el)
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(1.0)
+                                .child(
+                                    text(&viewer.name)
+                                        .font(k.ty.small_medium)
+                                        .color(k.c.text_base),
+                                )
+                                .child(
+                                    text(format!("AniList #{}", viewer.id))
+                                        .font(k.ty.caption())
+                                        .color(k.c.text_muted),
+                                ),
+                        )
+                })
+        } else {
+            None
+        };
+        // Cached O(1) sidebar counts keyed by `(lib_version, progress_version)` so idle frames
+        // and animations never scan `library.entries()`.
+        let (total_books, reading_books, unread_books, completed_books) =
+            out.as_deref().map_or((0usize, 0usize, 0usize, 0usize), |o| {
+                let lv = o.library.version();
+                let pv = s.progress_version;
+                let mut cache = s.query_cache.borrow_mut();
+                if cache.counts_lib_version == lv && cache.counts_progress_version == pv {
+                    return cache.counts;
+                }
+                let mut total = 0usize;
+                let mut reading = 0usize;
+                let mut unread = 0usize;
+                let mut completed = 0usize;
+                for e in o.library.entries() {
+                    total += 1;
+                    if e.page_count > 0 && e.last_page + 1 >= e.page_count {
+                        completed += 1;
+                    } else if e.last_page > 0 {
+                        reading += 1;
+                    } else {
+                        unread += 1;
+                    }
+                }
+                let next = (total, reading, unread, completed);
+                cache.counts_lib_version = lv;
+                cache.counts_progress_version = pv;
+                cache.counts = next;
+                next
+            });
+
+        let library_active = s.shell.active == NavSection::Library;
+        let filter_row = |label: &str,
+                          glyph: &'static rune::Icon,
+                          count: usize,
+                          target_filter: ruka_core::library::LibraryFilter| {
+            let mut r = ruka_sidebar_row(label, k)
+                .icon(glyph)
+                .selected(library_active && s.selected_series.is_none() && s.library_filter == target_filter)
+                .on_select(move |app: &mut State, _tx| {
+                    app.selected_series = None;
+                    app.library_filter = target_filter;
+                    app.shell.select(NavSection::Library);
+                    app.query_cache.borrow_mut().series_lib_version = u64::MAX;
+                    app.schedule_save();
+                });
+            if count > 0 {
+                r = r.detail(count.to_string());
+            }
+            r.build(k)
+        };
+
+        let mut continue_row = ruka_sidebar_row("Continue Reading", k)
+            .icon(&icons::CLOCK)
+            .selected(s.shell.active == NavSection::ContinueReading)
+            .on_select(|app: &mut State, _tx| {
+                app.shell.select(NavSection::ContinueReading);
+            });
+        if reading_books > 0 {
+            continue_row = continue_row.detail(reading_books.to_string());
+        }
+
+        let library_section = RukaSidebarSection::new("Library")
+            .row(continue_row.build(k))
+            .row(filter_row(
+                "All Manga",
+                &icons::LIBRARY,
+                total_books,
+                ruka_core::library::LibraryFilter::All,
+            ))
+            .row(filter_row(
+                "Reading",
+                &icons::READER,
+                reading_books,
+                ruka_core::library::LibraryFilter::Reading,
+            ))
+            .row(filter_row(
+                "Unread",
+                &icons::CIRCLE,
+                unread_books,
+                ruka_core::library::LibraryFilter::Unread,
+            ))
+            .row(filter_row(
+                "Completed",
+                &icons::CIRCLE_CHECK,
+                completed_books,
+                ruka_core::library::LibraryFilter::Completed,
+            ));
+
+        let tracked_count = s.tracker_bindings.len();
+        let queued_count = s.tracker_queue.len();
+        let anilist_active = s.shell.active == NavSection::AniList;
+        let mut anilist_section = RukaSidebarSection::new("AniList");
+        if s.anilist_connected {
+            let (manga_reading, manga_planning, manga_completed) = out.as_deref().map_or((0usize, 0usize, 0usize), |o| {
+                o.anilist_manga_list.iter().fold((0, 0, 0), |(r, p, c), it| match it.list_status {
+                    Some(ruka_core::tracker::AniListListStatus::Current) => (r + 1, p, c),
+                    Some(ruka_core::tracker::AniListListStatus::Planning) => (r, p + 1, c),
+                    Some(ruka_core::tracker::AniListListStatus::Completed) => (r, p, c + 1),
+                    _ => (r, p, c),
+                })
+            });
+            let manga_status_row = |label: &str,
+                                    glyph: &'static rune::Icon,
+                                    count: usize,
+                                    status: ruka_core::tracker::AniListListStatus| {
+                let mut r = ruka_sidebar_row(label, k)
+                    .icon(glyph)
+                    .selected(
+                        anilist_active
+                            && s.anilist_tab == crate::state::AniListHubTab::MyList
+                            && s.anilist_media_kind == ruka_core::tracker::AniListMediaKind::Manga
+                            && s.anilist_status_filter == Some(status),
+                    )
+                    .on_select(move |app: &mut State, _tx| {
+                        app.anilist_tab = crate::state::AniListHubTab::MyList;
+                        app.anilist_media_kind = ruka_core::tracker::AniListMediaKind::Manga;
+                        app.anilist_status_filter = Some(status);
+                        app.anilist_selected_item = None;
+                        app.shell.select(NavSection::AniList);
+                        app.request_anilist_hub();
+                    });
+                if count > 0 {
+                    r = r.detail(count.to_string());
+                }
+                r.build(k)
+            };
+            anilist_section = anilist_section
+                .row(
+                    ruka_sidebar_row("My Lists", k)
+                        .icon(&icons::ANILIST)
+                        .selected(
+                            anilist_active
+                                && s.anilist_tab == crate::state::AniListHubTab::MyList
+                                && s.anilist_status_filter.is_none(),
+                        )
+                        .on_select(|app: &mut State, _tx| {
+                            app.anilist_tab = crate::state::AniListHubTab::MyList;
+                            app.anilist_status_filter = None;
+                            app.anilist_selected_item = None;
+                            app.shell.select(NavSection::AniList);
+                            app.request_anilist_hub();
+                        })
+                        .build(k),
+                )
+                .row(manga_status_row(
+                    "Currently Reading",
+                    &icons::READER,
+                    manga_reading,
+                    ruka_core::tracker::AniListListStatus::Current,
+                ))
+                .row(manga_status_row(
+                    "Planning",
+                    &icons::CLOCK,
+                    manga_planning,
+                    ruka_core::tracker::AniListListStatus::Planning,
+                ))
+                .row(manga_status_row(
+                    "Completed",
+                    &icons::CIRCLE_CHECK,
+                    manga_completed,
+                    ruka_core::tracker::AniListListStatus::Completed,
+                ))
+                .row(
+                    ruka_sidebar_row("Discover", k)
+                        .icon(&icons::SEARCH)
+                        .selected(anilist_active && s.anilist_tab == crate::state::AniListHubTab::Discover)
+                        .on_select(|app: &mut State, _tx| {
+                            app.anilist_tab = crate::state::AniListHubTab::Discover;
+                            app.anilist_selected_item = None;
+                            app.shell.select(NavSection::AniList);
+                            if !app.anilist_browse_requested_kinds.contains(&app.anilist_media_kind) {
+                                app.request_anilist_browse();
+                            }
+                        })
+                        .build(k),
+                );
+            let mut tracked_row = ruka_sidebar_row("Tracked Series", k)
+                .icon(&icons::LINK)
+                .selected(
+                    s.settings_open && s.settings_tab == crate::state::SettingsTab::Trackers,
+                )
+                .on_select(|app: &mut State, _tx| {
+                    if app.shell.is_compact() {
+                        app.shell.sidebar.set_open(false);
+                    }
+                    app.settings_open = true;
+                    app.settings_tab = crate::state::SettingsTab::Trackers;
+                });
+            if tracked_count > 0 {
+                tracked_row = tracked_row.detail(tracked_count.to_string());
+            }
+            anilist_section = anilist_section.row(tracked_row.build(k));
+
+            let auth_expired = out.as_deref().is_some_and(|o| o.tracker_auth_expired);
+            let sync_icon = if auth_expired {
+                &icons::WARNING
+            } else if queued_count > 0 {
+                &icons::CLOUD_UPLOAD
+            } else {
+                &icons::CIRCLE_CHECK
+            };
+            let mut sync_row = ruka_sidebar_row("Sync Queue", k)
+                .icon(sync_icon)
+                .on_select(|app: &mut State, _tx| {
+                    if app.tracker_queue.is_empty() {
+                        app.show_toast("AniList is up to date");
+                    } else {
+                        app.flush_tracker_queue();
+                        app.show_toast("Syncing queued updates to AniList…");
+                    }
+                });
+            if auth_expired {
+                sync_row = sync_row.detail("Reconnect");
+            } else if queued_count > 0 {
+                sync_row = sync_row.badge(queued_count.to_string());
+            } else {
+                sync_row = sync_row.detail("Up to date");
+            }
+            anilist_section = anilist_section.row(sync_row.build(k));
+        } else {
+            anilist_section = anilist_section.row(
+                ruka_sidebar_row("Connect AniList", k)
+                    .icon(&icons::ANILIST)
+                    .on_select(|app: &mut State, _tx| {
+                        if app.shell.is_compact() {
+                            app.shell.sidebar.set_open(false);
+                        }
+                        app.settings_open = true;
+                        app.settings_tab = crate::state::SettingsTab::Trackers;
+                    })
+                    .build(k),
+            );
+        }
+
+        // Scrollable top sections: Library -> Series (quick jump from query_cache) -> AniList.
+        let mut sections = vec![library_section];
+        {
+            let qc = s.query_cache.borrow();
+            let mut series_items: Vec<(String, u32, usize, bool)> = qc
+                .series_groups
+                .iter()
+                .map(|g| {
+                    let tracked = s.lookup_tracker_binding(&g.name).is_some();
+                    let pct = if g.total_pages > 0 {
+                        ((g.read_pages as f32 / g.total_pages as f32) * 100.0)
+                            .round()
+                            .min(100.0) as u32
+                    } else {
+                        0
+                    };
+                    (g.name.clone(), pct, g.entry_indices.len(), tracked)
+                })
+                .collect();
+            series_items.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+            series_items.truncate(6);
+            if !series_items.is_empty() {
+                let mut series_section = RukaSidebarSection::new("Series");
+                for (name, pct, vol_count, tracked) in series_items {
+                    let target = name.clone();
+                    let selected = library_active
+                        && s.selected_series
+                            .as_deref()
+                            .is_some_and(|cur| cur.eq_ignore_ascii_case(&name));
+                    let row_icon = if tracked {
+                        &icons::ANILIST
+                    } else {
+                        &icons::LIBRARY
+                    };
+                    let detail = if pct > 0 {
+                        format!("{pct}%")
+                    } else {
+                        format!("{vol_count}v")
+                    };
+                    let r = ruka_sidebar_row(name, k)
+                        .icon(row_icon)
+                        .selected(selected)
+                        .detail(detail)
+                        .on_select(move |app: &mut State, _tx| {
+                            app.open_series(target.clone());
+                        });
+                    series_section = series_section.row(r.build(k));
+                }
+                sections.push(series_section);
+            }
+        }
+        sections.push(anilist_section);
+
+        // Pinned bottom sections: Actions and Settings always sit cleanly at the bottom
+        // above the account chip so nothing ever appears confusingly below Settings.
+        let actions_section = RukaSidebarSection::new("Actions")
+            .row(
+                ruka_sidebar_row("Incognito", k)
+                    .icon(if s.incognito {
+                        &icons::EYE_OFF
+                    } else {
+                        &icons::EYE
+                    })
+                    .selected(s.incognito)
+                    .detail(if s.incognito { "On" } else { "Off" })
+                    .on_select(|app: &mut State, _tx| {
+                        app.toggle_incognito();
+                    })
+                    .build(k),
+            )
+            .row(
+                ruka_sidebar_row("Import CBZ…", k)
+                    .icon(&icons::PLUS)
+                    .on_select(|_app: &mut State, tx: &mut Tx| {
+                        tx.open_files(import_cbz_dialog_options(), |st: &mut State, res, _| {
+                            if let Ok(Some(paths)) = res {
+                                st.import_files(paths);
+                            }
+                        });
+                    })
+                    .build(k),
+            )
+            .row(
+                ruka_sidebar_row("Add Folder…", k)
+                    .icon(&icons::FOLDER_OPEN)
+                    .on_select(|_app: &mut State, tx: &mut Tx| {
+                        tx.open_folder(add_folder_dialog_options(), |st: &mut State, res, _| {
+                            if let Ok(Some(path)) = res {
+                                st.scan_folder(path);
+                            }
+                        });
+                    })
+                    .build(k),
+            )
+            .row(
+                ruka_sidebar_row("Shortcuts", k)
+                    .icon(&icons::KEYBOARD)
+                    .selected(s.help_open)
+                    .on_select(|app: &mut State, _tx| {
+                        if app.shell.is_compact() {
+                            app.shell.sidebar.set_open(false);
+                        }
+                        app.help_open = true;
+                    })
+                    .build(k),
+            )
+            .row(
+                ruka_sidebar_row("Settings", k)
+                    .icon(&icons::SETTINGS)
+                    .selected(s.settings_open)
+                    .on_select(|app: &mut State, _tx| {
+                        if app.shell.is_compact() {
+                            app.shell.sidebar.set_open(false);
+                        }
+                        app.settings_open = true;
+                    })
+                    .build(k),
+            );
+        sections.push(actions_section);
+
         build_shell(
             &s.shell,
             |app: &mut State| &mut app.shell,
-            |app: &mut State| app.settings_open = true,
-            s.settings_open,
+            sections,
+            vec![],
             reduced_motion,
             toolbar,
-            cx.titlebar_inset(),
+            chrome.leading,
+            sidebar_footer,
             main,
-            &k,
+            k,
         )
     };
 
-    el().w_full()
+    let is_busy = out
+        .as_deref()
+        .is_some_and(|o| o.import_in_flight > 0 || o.tracker_search_busy);
+    let mut app_root = el()
+        .w_full()
         .h_full()
         .on_drop_files(|st: &mut State, files: &[PathBuf], _| {
             let mut cbz_files = Vec::new();
@@ -423,7 +1112,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             }
         })
         .child(root_view)
-        .children(overlays)
+        .children(overlays);
+    if is_busy {
+        app_root = app_root.cursor(rune::Cursor::Progress);
+    }
+    app_root
 }
 
 fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
@@ -481,6 +1174,51 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
 
+    let (synced_queue, sync_toast, auth_expired, oauth_url, oauth_connected) = s
+        .out
+        .lock()
+        .ok()
+        .map(|mut g| {
+            let expired = std::mem::take(&mut g.tracker_auth_expired);
+            (
+                g.tracker_synced_queue.take(),
+                g.tracker_sync_toast.take(),
+                expired,
+                g.tracker_oauth_url.take(),
+                g.tracker_oauth_connected.take(),
+            )
+        })
+        .unwrap_or((None, None, false, None, None));
+    if let Some(remaining) = synced_queue {
+        if remaining != s.tracker_queue {
+            s.tracker_queue = remaining;
+            s.schedule_save();
+        }
+        changed = true;
+    }
+    if auth_expired {
+        s.anilist_connected = false;
+        s.show_toast("AniList login expired — reconnect in Settings");
+        changed = true;
+    } else if let Some(msg) = sync_toast {
+        s.show_toast(msg);
+        changed = true;
+    }
+    if let Some(url) = oauth_url {
+        let _ = tx.open_url_redacted(&url);
+        s.show_toast("Opening browser to authorize AniList…");
+        changed = true;
+    }
+    if let Some(provider) = oauth_connected {
+        match provider {
+            ruka_core::tracker::TrackerProviderKind::AniList => s.anilist_connected = true,
+        }
+        s.show_toast(format!("Connected to {}!", provider.label()));
+        s.request_anilist_viewer();
+        s.flush_tracker_queue();
+        changed = true;
+    }
+
     let vw = f32::from_bits(s.last_viewport_width.load(Ordering::Relaxed));
     if vw > 0.0 && (vw < ruka_ui::shell::COMPACT_BREAKPOINT) != s.shell.is_compact() {
         s.shell.sync_viewport(vw);
@@ -489,6 +1227,18 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
 
     // Schedule exact native wakeups for toast dismissal and debounced persistence saves
     // so timers fire on time with zero idle polling frames.
+    if !s.sync_prompt_paused
+        && let Some(until) = s.sync_prompt_until
+    {
+        let now = Instant::now();
+        if now >= until {
+            s.dismiss_sync_prompt();
+            changed = true;
+        } else {
+            tx.wake_after(until.duration_since(now));
+        }
+    }
+
     if let Some(until) = s.toast_until {
         let now = Instant::now();
         if now >= until {
@@ -541,6 +1291,7 @@ fn main() {
         on_key: Some(on_key),
         ..AppSpec::new("Ruka", (1100.0, 760.0), State::default, view)
     })
+    .titlebar(rune::Titlebar::new(48.0))
     .transparent(true)
     .max_native_materials(16)
     .run();
@@ -585,6 +1336,20 @@ mod tests {
         assert!(
             scrubber_rect[1] > 600.0 && scrubber_rect[3] < 80.0,
             "scrubber must be pinned compactly at the bottom edge, got {scrubber_rect:?}"
+        );
+        // Verify clicking the scrubber area while hidden at rest does not accidentally scrub page.
+        let page_before = rt.state.out.lock().map(|o| o.current_page).unwrap_or(99);
+        let (sx, sy) = (
+            scrubber_rect[0] + scrubber_rect[2] * 0.25,
+            scrubber_rect[1] + scrubber_rect[3] * 0.5,
+        );
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.5 / 60.0);
+        let page_after = rt.state.out.lock().map(|o| o.current_page).unwrap_or(99);
+        assert_eq!(
+            page_after, page_before,
+            "clicking hidden scrubber must not change page"
         );
         let trigger_rect = rt
             .elements()
@@ -793,7 +1558,7 @@ mod tests {
 
         // Bookmarks drawer renders cleanly
         rt.state.bookmarks.insert(4);
-        rt.state.bookmarks_drawer_open = true;
+        rt.state.set_bookmarks_drawer_open(true);
         rt.frame(0.0);
     }
 
@@ -867,7 +1632,7 @@ mod tests {
             });
         }
         rt.frame(0.0);
-        assert!(rt.presented("library-card-0").is_some());
+        assert!(rt.presented("series-card-0").is_some());
 
         rt.state.sort_asc = false;
         rt.frame(1.0 / 60.0);
@@ -875,7 +1640,7 @@ mod tests {
         for (idx, tier) in CardRounding::ALL.into_iter().enumerate() {
             rt.state.card_rounding = tier;
             rt.frame((idx + 2) as f64 / 60.0);
-            assert!(rt.presented("library-card-0").is_some());
+            assert!(rt.presented("series-card-0").is_some());
         }
     }
 
@@ -940,11 +1705,12 @@ mod tests {
         // remember_zoom queues pending_zoom_restore on open_cbz and close_reader closes drawer.
         rt.state.remember_zoom = true;
         rt.state.zoom_level = 1.75;
-        rt.state.bookmarks_drawer_open = true;
+        rt.state.set_bookmarks_drawer_open(true);
         rt.state.open_cbz(PathBuf::from("/comics/zoom_test.cbz"));
         assert_eq!(rt.state.pending_zoom_restore, Some(1.75));
+        rt.state.set_bookmarks_drawer_open(true);
         rt.state.close_reader();
-        assert!(!rt.state.bookmarks_drawer_open);
+        assert!(!rt.state.bookmarks_drawer.is_open());
     }
 
     #[test]
@@ -1132,7 +1898,7 @@ mod tests {
         s_grid.card_size = ruka_core::library::CardSize::ExtraLarge;
         let mut rt_grid = Runtime::new(s_grid, view, (1100.0, 760.0), env);
         rt_grid.frame(0.0);
-        assert!(rt_grid.presented("library-card-0").is_some());
+        assert!(rt_grid.presented("series-card-0").is_some());
 
         let mut s_series = make_state();
         s_series.group_series = true;
@@ -1263,5 +2029,374 @@ mod tests {
         ];
         assert_eq!(workers::probe_upright_dims(JPEG_640X480), Some((640, 480)));
         assert_eq!(workers::probe_upright_dims(b"not an image"), None);
+    }
+
+    #[test]
+    fn audit_fixes_nan_settings_incognito_bookmarks_and_vim_z_chords() {
+        let mut st = State::default();
+        let bad = ruka_core::persistence::PersistedSettings {
+            zoom_level: f32::NAN,
+            webtoon_padding: f32::INFINITY,
+            spread_ratio_threshold: f32::NEG_INFINITY,
+            ..Default::default()
+        };
+        st.apply_settings(bad);
+        assert_eq!(st.zoom_level, 1.0);
+        assert_eq!(st.webtoon_padding, 0.0);
+        assert_eq!(
+            st.spread_ratio_threshold,
+            ruka_core::reader::DEFAULT_SPREAD_RATIO_THRESHOLD
+        );
+
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(st, view, (1100.0, 760.0), env);
+        rt.on_key = Some(on_key);
+        rt.state.reading = true;
+        rt.state.input_mode = InputMode::Vim;
+        if let Ok(mut out) = rt.state.out.lock() {
+            out.active_path = Some(PathBuf::from("/comics/priv.cbz"));
+            out.page_count = 10;
+            out.current_page = 3;
+        }
+
+        // Incognito must never write marks or bookmarks into persisted maps.
+        rt.state.toggle_incognito();
+        rt.state.set_mark('a');
+        rt.state.toggle_bookmark();
+        assert!(rt.state.marks_by_path.is_empty());
+        assert!(rt.state.bookmarks_by_path.is_empty());
+
+        // `z` + `Esc` must cancel the chord without closing the reader.
+        rt.frame(0.0);
+        rt.key(KeyEvent { key: Key::Text("z".into()), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.vim.pending_z, "z must set pending_z");
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(2.0 / 60.0);
+        assert!(rt.state.reading);
+        assert!(!rt.state.vim.has_pending());
+
+        // `z2` must switch fit mode to FitWidth in Vim mode.
+        rt.key(KeyEvent { key: Key::Text("z".into()), mods: Mods::default() });
+        rt.frame(3.0 / 60.0);
+        assert!(rt.state.vim.pending_z, "second z must set pending_z");
+        rt.key(KeyEvent { key: Key::Text("2".into()), mods: Mods::default() });
+        rt.frame(4.0 / 60.0);
+        assert_eq!(rt.state.fit, FitMode::FitWidth);
+    }
+
+    #[test]
+    fn phase5_app_lock_blocks_shortcuts_and_tracker_queue_respects_incognito() {
+        use ruka_core::tracker::{SyncUnit, TrackerMedia, TrackerProviderKind};
+
+        let mut st = State::default();
+        st.lock_setup_input = rune::TextEdit::new("1234");
+        st.enable_app_lock();
+        assert!(st.app_lock.is_some());
+        st.lock_app();
+        assert!(st.app_locked);
+
+        let mut rt = Runtime::new(
+            st,
+            view,
+            (1100.0, 760.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        assert!(rt.presented("app-lock-screen").is_some());
+
+        // Shortcuts like Cmd+, and Esc must be blocked while locked.
+        rt.key(KeyEvent {
+            key: Key::Command(','),
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.app_locked);
+        assert!(!rt.state.settings_open);
+
+        // Wrong passcode fails; correct passcode unlocks.
+        rt.state.lock_input = rune::TextEdit::new("0000");
+        assert!(!rt.state.attempt_unlock());
+        assert!(rt.state.app_locked);
+        assert!(rt.state.lock_error.is_some());
+
+        rt.state.lock_input = rune::TextEdit::new("1234");
+        assert!(rt.state.attempt_unlock());
+        assert!(!rt.state.app_locked);
+
+        // Binding a series & finishing a volume enqueues tracker update (suppressed in Incognito).
+        if let Ok(mut out) = rt.state.out.lock() {
+            out.library.upsert(LibraryEntry {
+                path: PathBuf::from("/comics/berserk_v03.cbz"),
+                title: "Berserk Vol. 03".into(),
+                series: Some("Berserk".into()),
+                page_count: 10,
+                last_page: 8,
+                ..Default::default()
+            });
+            out.active_path = Some(PathBuf::from("/comics/berserk_v03.cbz"));
+            out.page_count = 10;
+            out.current_page = 8;
+        }
+        rt.state.open_link_dialog("Berserk".into());
+        rt.frame(2.0 / 60.0);
+        assert!(rt.state.link_dialog_series.is_some());
+        rt.state.bind_series_tracker(
+            "Berserk",
+            TrackerMedia {
+                provider: TrackerProviderKind::AniList,
+                media_id: 30002,
+                title: "Berserk".into(),
+                total_chapters: None,
+                total_volumes: Some(42),
+                year: Some(1989),
+                ..Default::default()
+            },
+            SyncUnit::Volume,
+        );
+        rt.state.reading = true;
+        rt.state.anilist_connected = true;
+        rt.state.toggle_incognito();
+        rt.state
+            .on_book_completed(std::path::Path::new("/comics/berserk_v03.cbz"));
+        assert!(
+            rt.state.pending_sync_prompt.is_none()
+                && rt.state.active_sync_prompt.is_none()
+                && rt.state.tracker_queue.is_empty(),
+            "incognito must suppress tracker prompt and queue"
+        );
+        rt.state.toggle_incognito();
+        rt.state
+            .on_book_completed(std::path::Path::new("/comics/berserk_v03.cbz"));
+        assert!(
+            rt.state.confirm_action.is_none() && rt.state.active_sync_prompt.is_none(),
+            "completion inside the reader must NOT interrupt the last page with a modal or toast"
+        );
+        assert!(rt.state.pending_sync_prompt.is_some());
+        // Closing the reader promotes the queued completion into a non-blocking corner toast.
+        rt.state.close_reader();
+        let prompt = rt
+            .state
+            .active_sync_prompt
+            .clone()
+            .expect("expected non-blocking sync toast on close_reader");
+        assert_eq!(prompt.update.progress, 3);
+        assert_eq!(prompt.update.sync_unit, SyncUnit::Volume);
+        assert!(prompt.update.started_at.is_some());
+        rt.frame(3.0 / 60.0);
+        // Re-triggering completion on the same volume in this session must not spam a second prompt.
+        rt.state.dismiss_sync_prompt();
+        rt.state
+            .on_book_completed(std::path::Path::new("/comics/berserk_v03.cbz"));
+        assert!(rt.state.active_sync_prompt.is_none() && rt.state.pending_sync_prompt.is_none());
+        // Confirming enqueues the update.
+        rt.state.queue_and_flush_tracker_update(prompt.update);
+        assert_eq!(rt.state.tracker_queue.len(), 1);
+        assert_eq!(rt.state.tracker_queue[0].progress, 3);
+    }
+
+    #[test]
+    fn auto_hide_toolbar_defaults_off_and_reveals_on_hover() {
+        // Default OFF: toolbar sits in normal flow above the reader, no auto-hide zone.
+        let mut rt_off = Runtime::new(
+            State::default(),
+            view,
+            (1100.0, 760.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        assert!(!rt_off.state.auto_hide_toolbar, "auto-hide must default OFF");
+        rt_off.state.reading = true;
+        if let Ok(mut out) = rt_off.state.out.lock() {
+            out.archive_loaded = true;
+            out.page_count = 6;
+            out.current_page = 0;
+        }
+        rt_off.frame(0.0);
+        assert!(
+            rt_off.presented("reader-toolbar-zone").is_none(),
+            "auto-hide toolbar zone should not mount when auto-hide is off"
+        );
+
+        // Opt-in ON, hidden at rest: zone mounts at top edge, header sits at alpha 0.0 & inert.
+        let mut rt_hidden = Runtime::new(
+            State::default(),
+            view,
+            (1100.0, 760.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt_hidden.state.reading = true;
+        rt_hidden.state.auto_hide_toolbar = true;
+        rt_hidden.state.toolbar_hovered = false;
+        if let Ok(mut out) = rt_hidden.state.out.lock() {
+            out.archive_loaded = true;
+            out.page_count = 6;
+            out.current_page = 0;
+        }
+        rt_hidden.frame(0.0);
+        let (zone_rect, _) = rt_hidden
+            .presented("reader-toolbar-zone")
+            .expect("reader-toolbar-zone must mount when auto-hide is enabled");
+        assert!(zone_rect[1] < 1.0 && zone_rect[3] <= 56.0, "zone at top edge: {zone_rect:?}");
+        let (_, hidden_alpha) = rt_hidden
+            .presented("reader-toolbar-header")
+            .expect("reader-toolbar-header must mount inside auto-hide zone");
+        assert!(hidden_alpha < 0.01, "expected hidden alpha ~0.0, got {hidden_alpha}");
+
+        // Opt-in ON, hovered: header reveals smoothly at top edge with opacity 1.0.
+        let mut rt_hover = Runtime::new(
+            State::default(),
+            view,
+            (1100.0, 760.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt_hover.state.reading = true;
+        rt_hover.state.auto_hide_toolbar = true;
+        rt_hover.state.toolbar_hovered = true;
+        if let Ok(mut out) = rt_hover.state.out.lock() {
+            out.archive_loaded = true;
+            out.page_count = 6;
+            out.current_page = 0;
+        }
+        rt_hover.frame(0.0);
+        let (rect, hover_alpha) = rt_hover
+            .presented("reader-toolbar-header")
+            .expect("reader-toolbar-header must be presented when hovered");
+        assert!(rect[1] < 1.0, "revealed toolbar must sit at top edge, got {rect:?}");
+        assert!(hover_alpha > 0.99, "expected revealed alpha ~1.0, got {hover_alpha}");
+    }
+
+    #[test]
+    fn unified_series_hero_renders_narrow_and_wide_with_cached_anilist() {
+        use ruka_core::tracker::{SyncUnit, TrackerMedia, TrackerProviderKind};
+        let mut rt = Runtime::new(
+            State::default(),
+            view,
+            (390.0, 844.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        if let Ok(mut out) = rt.state.out.lock() {
+            out.library.upsert(LibraryEntry {
+                path: PathBuf::from("/comics/dune_v01.cbz"),
+                title: "Dune Vol. 01".into(),
+                series: Some("Dune".into()),
+                page_count: 120,
+                last_page: 25,
+                ..Default::default()
+            });
+            out.tracker_details.insert(
+                99901,
+                ruka_core::tracker::AniListSeriesDetails {
+                    media_id: 99901,
+                    title: "Dune".into(),
+                    status: Some("Finished".into()),
+                    format: Some("Manga".into()),
+                    start_date: Some("2020".into()),
+                    end_date: Some("2022".into()),
+                    chapters: Some(32),
+                    volumes: Some(4),
+                    average_score: Some(84),
+                    authors: vec!["Frank Herbert".into()],
+                    genres: vec!["Sci-Fi".into(), "Adventure".into()],
+                    description: Some("A desert planet saga.".repeat(30)),
+                    banner_url: None,
+                },
+            );
+            out.tracker_details_fetched_at
+                .insert(99901, ruka_core::persistence::now_epoch_secs());
+        }
+        rt.state.bind_series_tracker(
+            "Dune",
+            TrackerMedia {
+                provider: TrackerProviderKind::AniList,
+                media_id: 99901,
+                title: "Dune".into(),
+                total_chapters: Some(32),
+                total_volumes: Some(4),
+                year: Some(2020),
+                ..Default::default()
+            },
+            SyncUnit::Volume,
+        );
+        rt.state.open_series("Dune".into());
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.selected_series.as_deref() == Some("Dune"));
+
+        let mut rt_wide = Runtime::new(
+            State::default(),
+            view,
+            (1280.0, 800.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        if let Ok(mut out) = rt_wide.state.out.lock() {
+            out.library.upsert(LibraryEntry {
+                path: PathBuf::from("/comics/dune_v01.cbz"),
+                title: "Dune Vol. 01".into(),
+                series: Some("Dune".into()),
+                page_count: 120,
+                last_page: 25,
+                ..Default::default()
+            });
+            out.tracker_details.insert(
+                99901,
+                ruka_core::tracker::AniListSeriesDetails {
+                    media_id: 99901,
+                    title: "Dune".into(),
+                    status: Some("Finished".into()),
+                    format: Some("Manga".into()),
+                    start_date: Some("2020".into()),
+                    end_date: Some("2022".into()),
+                    chapters: Some(32),
+                    volumes: Some(4),
+                    average_score: Some(84),
+                    authors: vec!["Frank Herbert".into()],
+                    genres: vec!["Sci-Fi".into(), "Adventure".into()],
+                    description: Some("A desert planet saga.".repeat(30)),
+                    banner_url: None,
+                },
+            );
+        }
+        rt_wide.state.bind_series_tracker(
+            "Dune",
+            TrackerMedia {
+                provider: TrackerProviderKind::AniList,
+                media_id: 99901,
+                title: "Dune".into(),
+                total_chapters: Some(32),
+                total_volumes: Some(4),
+                year: Some(2020),
+                ..Default::default()
+            },
+            SyncUnit::Volume,
+        );
+        rt_wide.state.open_series("Dune".into());
+        rt_wide.state.synopsis_expanded = true;
+        rt_wide.frame(2.0 / 60.0);
+        assert!(rt_wide.state.synopsis_expanded);
     }
 }

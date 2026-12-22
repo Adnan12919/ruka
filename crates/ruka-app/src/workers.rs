@@ -9,10 +9,11 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use ruka_core::archive::CbzArchive;
 use ruka_core::cover_cache::{
-    cover_cache_bytes, cover_cache_dir, cover_cache_path_with_meta, read_cached_cover_at,
-    write_cached_cover_at,
+    clear_cover_cache, cover_cache_dir, cover_cache_path_with_meta, migrate_legacy_covers,
+    prune_cover_cache, read_cached_cover_at, write_cached_cover_at,
 };
 use ruka_core::library::{CardSize, LibraryEntry, parse_comic_info_metadata, scan_cbz_folder};
+use ruka_core::memory::{plan_eviction_with_keep, system_memory_budget};
 use ruka_core::persistence::now_epoch_secs;
 use rune::{ImageCache, ImageLimits, SurfaceFit, Waker};
 
@@ -26,8 +27,10 @@ const PAGE_IMAGE_LIMITS: ImageLimits = ImageLimits::new()
     .with_first_frame_only(true);
 
 /// Canonical native image limits for library cover posters.
+/// Keep CPU mip chains retained (strictly bounded by `max_gpu_covers()` LRU) so fast
+/// scrolling across `virtual_grid` places the exact crisp mip level immediately without
+/// async re-decode blur.
 const COVER_IMAGE_LIMITS: ImageLimits = ImageLimits::new()
-    .with_gpu_only(true)
     .with_first_frame_only(true);
 
 /// Probe upright `[width, height]` from encoded image bytes via Rune's native bounded header
@@ -38,17 +41,55 @@ pub(crate) fn probe_upright_dims(bytes: &[u8]) -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
-fn cover_cache_path_for(cover_dir: &Path, archive_path: &Path) -> Option<PathBuf> {
-    let meta = fs::metadata(archive_path).ok()?;
+/// Maximum disk cover cache size before automatic LRU pruning (512 MiB).
+const MAX_DISK_COVER_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+/// Fallback per-page GPU byte estimate when header dimensions are unavailable (8 MiB).
+const FALLBACK_PAGE_BYTES: u64 = 8 * 1024 * 1024;
+
+fn max_gpu_covers() -> usize {
+    let budget = system_memory_budget() / 4;
+    // Assume ~1.9 MiB per decoded cover poster (576x822 RGBA8).
+    ((budget / 1_900_000) as usize).clamp(64, 512)
+}
+
+fn insert_cover_bounded(guard: &mut WorkerOut, cache: &ImageCache, path: PathBuf, img: rune::Image) {
+    let cap = max_gpu_covers();
+    // Skip O(N) `retain()` on brand-new covers (the common case during bulk imports).
+    let existed = guard.covers.insert(path.clone(), img).is_some();
+    if existed {
+        guard.cover_lru.retain(|p| p != &path);
+    }
+    guard.cover_lru.push_back(path);
+    while guard.cover_lru.len() > cap {
+        if let Some(evicted_path) = guard.cover_lru.pop_front()
+            && let Some(old) = guard.covers.remove(&evicted_path)
+        {
+            cache.evict(old.id());
+        }
+    }
+}
+
+type ImportJob = (PathBuf, bool);
+type ImportQueue = Arc<(Mutex<VecDeque<ImportJob>>, Condvar)>;
+type FileMetaKey = (u64, u128);
+type ArchiveCacheEntry = (PathBuf, Option<FileMetaKey>, CbzArchive<File>);
+
+fn file_meta_key(path: &Path) -> Option<FileMetaKey> {
+    let meta = fs::metadata(path).ok()?;
     let mtime = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_nanos());
+    Some((meta.len(), mtime))
+}
+
+fn cover_cache_path_for(cover_dir: &Path, archive_path: &Path) -> Option<PathBuf> {
+    let (len, mtime) = file_meta_key(archive_path)?;
     Some(cover_cache_path_with_meta(
         cover_dir,
         archive_path,
-        meta.len(),
+        len,
         mtime,
     ))
 }
@@ -61,6 +102,7 @@ fn load_cover_poster(cache: &ImageCache, bytes: Vec<u8>) -> rune::Image {
     cache.load_resized_with_limits(bytes, target, 2.0, SurfaceFit::Fill, COVER_IMAGE_LIMITS)
 }
 
+/// Returns `true` if the preload completed without being cancelled by a newer command.
 pub fn preload_window(
     cbz: &mut CbzArchive<File>,
     cache: &ImageCache,
@@ -69,10 +111,10 @@ pub fn preload_window(
     waker: &Waker,
     rx: &mpsc::Receiver<ReaderCmd>,
     pending: &mut Option<ReaderCmd>,
-) {
+) -> bool {
     let total = cbz.page_count();
     if total == 0 {
-        return;
+        return true;
     }
     let start = center.saturating_sub(2);
     let end = (center + 8).min(total - 1);
@@ -91,18 +133,37 @@ pub fn preload_window(
     }
 
     let cancel = Arc::new(AtomicBool::new(false));
+    let budget = system_memory_budget();
     let missing: Vec<usize> = {
-        let Ok(mut guard) = out.lock() else { return };
+        let Ok(mut guard) = out.lock() else { return false };
         if let Some(prev) = guard.active_cancel.replace(cancel.clone()) {
             prev.store(true, Ordering::Release);
         }
         guard.current_page = center;
-        let keep_lo = center.saturating_sub(16);
-        let keep_hi = center.saturating_add(32);
-        // Scalar range check — zero per-frame HashSet allocation.
-        guard.pages.retain(|&idx, _| idx >= keep_lo && idx <= keep_hi);
-        let warm_lo = center.saturating_sub(1);
-        let warm_hi = (center + 3).min(total - 1);
+        let keep_lo = center.saturating_sub(3);
+        let keep_hi = center.saturating_add(8);
+        // Adaptive host-RAM-budget eviction protecting the active reading window.
+        let entries: Vec<(usize, u64)> = guard
+            .pages
+            .keys()
+            .map(|&idx| {
+                let bytes = guard
+                    .page_bytes
+                    .get(&idx)
+                    .copied()
+                    .unwrap_or(FALLBACK_PAGE_BYTES);
+                (idx, bytes)
+            })
+            .collect();
+        let to_evict = plan_eviction_with_keep(&entries, center, keep_lo, keep_hi, budget);
+        for idx in to_evict {
+            guard.page_bytes.remove(&idx);
+            if let Some(old) = guard.pages.remove(&idx) {
+                cache.evict(old.id());
+            }
+        }
+        let warm_lo = center.saturating_sub(2);
+        let warm_hi = (center + 4).min(total - 1);
         for idx in warm_lo..=warm_hi {
             if let Some(img) = guard.pages.get(&idx) {
                 img.warm();
@@ -118,14 +179,17 @@ pub fn preload_window(
         if let Ok(newer) = rx.try_recv() {
             cancel.store(true, Ordering::Release);
             *pending = Some(newer);
-            return;
+            return false;
         }
         if cancel.load(Ordering::Acquire) {
-            return;
+            return false;
         }
         match cbz.read_page_bytes(idx) {
             Ok(bytes) => {
                 let dims = probe_upright_dims(&bytes);
+                let est_bytes = dims
+                    .map(|(w, h)| u64::from(w) * u64::from(h) * 4)
+                    .unwrap_or(FALLBACK_PAGE_BYTES);
                 let img = cache.load_with_limits(bytes, PAGE_IMAGE_LIMITS);
                 img.warm();
                 if let Ok(mut guard) = out.lock() {
@@ -141,6 +205,7 @@ pub fn preload_window(
                             guard.dims_version = guard.dims_version.wrapping_add(1);
                         }
                         guard.failed_pages.remove(&idx);
+                        guard.page_bytes.insert(idx, est_bytes);
                         guard.pages.insert(idx, img);
                     }
                 }
@@ -164,6 +229,7 @@ pub fn preload_window(
         }
     }
     waker();
+    true
 }
 
 #[cfg(test)]
@@ -185,7 +251,7 @@ fn index_cbz_entry_in(
     cover_dir: &Path,
 ) {
     let cache_path = cover_cache_path_for(cover_dir, path);
-    index_cbz_entry_with_cache(path, cbz, cache, out, cache_path.as_deref());
+    let _ = index_cbz_entry_with_cache(path, cbz, cache, out, cache_path.as_deref(), false);
 }
 
 fn index_cbz_entry_with_cache(
@@ -194,7 +260,8 @@ fn index_cbz_entry_with_cache(
     cache: &ImageCache,
     out: &Arc<Mutex<WorkerOut>>,
     cache_path: Option<&Path>,
-) {
+    decrement_in_flight: bool,
+) -> usize {
     let fallback_title = path
         .file_stem()
         .and_then(|n| n.to_str())
@@ -244,8 +311,14 @@ fn index_cbz_entry_with_cache(
             guard.added_timestamps.push((path.to_path_buf(), added_now));
         }
         if let Some(img) = cover {
-            guard.covers.insert(path.to_path_buf(), img);
+            insert_cover_bounded(&mut guard, cache, path.to_path_buf(), img);
         }
+        if decrement_in_flight {
+            guard.import_in_flight = guard.import_in_flight.saturating_sub(1);
+        }
+        guard.import_in_flight
+    } else {
+        0
     }
 }
 
@@ -255,8 +328,7 @@ pub fn spawn_import_pool(
     out: Arc<Mutex<WorkerOut>>,
     waker: Waker,
 ) {
-    let queue: Arc<(Mutex<VecDeque<PathBuf>>, Condvar)> =
-        Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
+    let queue: ImportQueue = Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
     let wake_state = Arc::new(Mutex::new((0usize, Instant::now())));
 
@@ -268,7 +340,7 @@ pub fn spawn_import_pool(
         let wake_state = wake_state.clone();
         let cover_dir = cover_cache_dir();
         std::thread::spawn(move || loop {
-            let path = {
+            let item = {
                 let Ok(mut guard) = q.0.lock() else { return };
                 while guard.is_empty() {
                     let Ok(next) = q.1.wait(guard) else { return };
@@ -276,22 +348,12 @@ pub fn spawn_import_pool(
                 }
                 guard.pop_front()
             };
-            let Some(path) = path else { continue };
+            let Some((path, force_reindex)) = item else { continue };
 
-            let (has_entry, has_cover) = out
-                .lock()
-                .map(|g| {
-                    (
-                        g.library.get_by_path(&path).is_some(),
-                        g.covers.contains_key(&path),
-                    )
-                })
-                .unwrap_or((false, false));
-            let Some(cache_path) = cover_cache_path_for(&cover_dir, &path) else {
-                if let Ok(mut guard) = out.lock() {
-                    guard.missing_paths.insert(path.clone());
-                }
+            let cache_path = cover_cache_path_for(&cover_dir, &path);
+            let Some(cache_path) = cache_path else {
                 let remaining = if let Ok(mut guard) = out.lock() {
+                    guard.missing_paths.insert(path);
                     guard.import_in_flight = guard.import_in_flight.saturating_sub(1);
                     guard.import_in_flight
                 } else {
@@ -302,30 +364,65 @@ pub fn spawn_import_pool(
                 }
                 continue;
             };
-            if has_entry && !has_cover {
-                if let Some(cached) = read_cached_cover_at(&cache_path) {
-                    let img = load_cover_poster(&cache, cached);
-                    if let Ok(mut guard) = out.lock() {
-                        guard.missing_paths.remove(&path);
-                        guard.covers.insert(path, img);
+
+            let (has_entry, has_cover) = out
+                .lock()
+                .map(|mut g| {
+                    // File exists again on disk — clear any stale missing status.
+                    g.missing_paths.remove(&path);
+                    (
+                        g.library.get_by_path(&path).is_some(),
+                        g.covers.contains_key(&path),
+                    )
+                })
+                .unwrap_or((false, false));
+
+            let mut decremented_remaining: Option<usize> = None;
+            if force_reindex || !(has_entry && has_cover) {
+                if !force_reindex && has_entry && !has_cover {
+                    if let Some(cached) = read_cached_cover_at(&cache_path) {
+                        let img = load_cover_poster(&cache, cached);
+                        if let Ok(mut guard) = out.lock() {
+                            insert_cover_bounded(&mut guard, &cache, path, img);
+                            guard.import_in_flight = guard.import_in_flight.saturating_sub(1);
+                            decremented_remaining = Some(guard.import_in_flight);
+                        }
+                    } else if let Ok(file) = File::open(&path)
+                        && let Ok(mut cbz) = CbzArchive::open(file)
+                    {
+                        decremented_remaining = Some(index_cbz_entry_with_cache(
+                            &path,
+                            &mut cbz,
+                            &cache,
+                            &out,
+                            Some(&cache_path),
+                            true,
+                        ));
                     }
                 } else if let Ok(file) = File::open(&path)
                     && let Ok(mut cbz) = CbzArchive::open(file)
                 {
-                    index_cbz_entry_with_cache(&path, &mut cbz, &cache, &out, Some(&cache_path));
+                    decremented_remaining = Some(index_cbz_entry_with_cache(
+                        &path,
+                        &mut cbz,
+                        &cache,
+                        &out,
+                        Some(&cache_path),
+                        true,
+                    ));
                 }
-            } else if !(has_entry && has_cover)
-                && let Ok(file) = File::open(&path)
-                && let Ok(mut cbz) = CbzArchive::open(file)
-            {
-                index_cbz_entry_with_cache(&path, &mut cbz, &cache, &out, Some(&cache_path));
             }
 
-            let remaining = if let Ok(mut guard) = out.lock() {
-                guard.import_in_flight = guard.import_in_flight.saturating_sub(1);
-                guard.import_in_flight
-            } else {
-                0
+            let remaining = match decremented_remaining {
+                Some(r) => r,
+                None => {
+                    if let Ok(mut guard) = out.lock() {
+                        guard.import_in_flight = guard.import_in_flight.saturating_sub(1);
+                        guard.import_in_flight
+                    } else {
+                        0
+                    }
+                }
             };
             let should_wake = remaining == 0
                 || wake_state
@@ -347,32 +444,51 @@ pub fn spawn_import_pool(
         });
     }
 
-    std::thread::spawn(move || {
-        while let Ok(cmd) = import_rx.recv() {
-            let paths = match cmd {
-                ImportCmd::ImportFiles(paths) => paths,
-                ImportCmd::ScanFolder(root) => scan_cbz_folder(&root),
-                ImportCmd::RefreshStats => {
-                    let bytes = cover_cache_bytes(&cover_cache_dir());
-                    if let Ok(mut guard) = out.lock() {
-                        guard.cover_cache_bytes = bytes;
-                    }
-                    waker();
-                    continue;
+    let _ = rune_core::task::serve("ruka-import-dispatch", import_rx, move |cmd| {
+        let (paths, force_reindex) = match cmd {
+            ImportCmd::ImportFiles(paths) => (paths, false),
+            ImportCmd::ReindexFiles(paths) => (paths, true),
+            ImportCmd::ScanFolder(root) => (scan_cbz_folder(&root), false),
+            ImportCmd::RefreshStats => {
+                let legacy_dir = ruka_core::persistence::data_dir().join("covers");
+                let target_dir = cover_cache_dir();
+                let _ = migrate_legacy_covers(&legacy_dir, &target_dir);
+                let bytes = prune_cover_cache(&target_dir, MAX_DISK_COVER_CACHE_BYTES);
+                if let Ok(mut guard) = out.lock() {
+                    guard.cover_cache_bytes = bytes;
                 }
-            };
-            if paths.is_empty() {
-                continue;
+                waker();
+                return std::ops::ControlFlow::Continue(());
             }
-            if let Ok(mut guard) = out.lock() {
-                guard.import_in_flight += paths.len();
+            ImportCmd::ClearCoverCache => {
+                let _ = clear_cover_cache(&cover_cache_dir());
+                if let Ok(mut guard) = out.lock() {
+                    guard.cover_cache_bytes = 0;
+                }
+                waker();
+                return std::ops::ControlFlow::Continue(());
             }
-            waker();
-            if let Ok(mut guard) = queue.0.lock() {
-                guard.extend(paths);
-                queue.1.notify_all();
-            }
+        };
+        if paths.is_empty() {
+            return std::ops::ControlFlow::Continue(());
         }
+        let mut seen = rune_core::FxHashSet::default();
+        let unique: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|p| seen.insert(p.clone()))
+            .collect();
+        if unique.is_empty() {
+            return std::ops::ControlFlow::Continue(());
+        }
+        if let Ok(mut guard) = out.lock() {
+            guard.import_in_flight += unique.len();
+        }
+        waker();
+        if let Ok(mut guard) = queue.0.lock() {
+            guard.extend(unique.into_iter().map(|p| (p, force_reindex)));
+            queue.1.notify_all();
+        }
+        std::ops::ControlFlow::Continue(())
     });
 }
 
@@ -383,10 +499,11 @@ pub fn spawn_reader_worker(
     incognito: Arc<AtomicBool>,
     waker: Waker,
 ) {
-    std::thread::spawn(move || {
+    let _ = std::thread::Builder::new()
+        .name("ruka-reader".into())
+        .spawn(move || {
         const ARCHIVE_LRU_CAP: usize = 3;
-        let mut archive_lru: VecDeque<(PathBuf, CbzArchive<File>)> =
-            VecDeque::with_capacity(ARCHIVE_LRU_CAP);
+        let mut archive_lru: VecDeque<ArchiveCacheEntry> = VecDeque::with_capacity(ARCHIVE_LRU_CAP);
         let mut active_archive_path: Option<PathBuf> = None;
         let mut pending: Option<ReaderCmd> = None;
 
@@ -424,14 +541,19 @@ pub fn spawn_reader_worker(
                         .and_then(|n| n.to_str())
                         .unwrap_or("Untitled")
                         .to_owned();
-                    let cached_pos = archive_lru.iter().position(|(p, _)| p == &path);
+                    let cur_meta = file_meta_key(&path);
+                    let cached_pos = archive_lru
+                        .iter()
+                        .position(|(p, m, _)| p == &path && *m == cur_meta);
                     let opened: Result<CbzArchive<File>, ruka_core::archive::ArchiveError> =
                         if let Some(pos) = cached_pos {
                             match archive_lru.remove(pos) {
-                                Some((_, cbz)) => Ok(cbz),
+                                Some((_, _, cbz)) => Ok(cbz),
                                 None => File::open(&path).map_err(Into::into).and_then(CbzArchive::open),
                             }
                         } else {
+                            // Drop stale cached entry if file changed on disk.
+                            archive_lru.retain(|(p, _, _)| p != &path);
                             File::open(&path).map_err(Into::into).and_then(CbzArchive::open)
                         };
                     match opened {
@@ -457,6 +579,7 @@ pub fn spawn_reader_worker(
                                 guard.archive_loaded = true;
                                 if !same_active {
                                     guard.pages.clear();
+                                    guard.page_bytes.clear();
                                     guard.probed_dims.clear();
                                     guard.dims_version = guard.dims_version.wrapping_add(1);
                                     guard.failed_pages.clear();
@@ -465,7 +588,7 @@ pub fn spawn_reader_worker(
                                 saved
                             };
                             waker();
-                            preload_window(
+                            let _ = preload_window(
                                 &mut cbz,
                                 &cache,
                                 &out,
@@ -482,7 +605,7 @@ pub fn spawn_reader_worker(
                                 waker();
                             }
                             active_archive_path = Some(path.clone());
-                            archive_lru.push_front((path, cbz));
+                            archive_lru.push_front((path, cur_meta, cbz));
                             archive_lru.truncate(ARCHIVE_LRU_CAP);
                         }
                         Err(err) => {
@@ -496,8 +619,8 @@ pub fn spawn_reader_worker(
                     }
                 }
                 ReaderCmd::LoadWindow(idx) => {
-                    if let Some((_, cbz)) = archive_lru.front_mut() {
-                        preload_window(
+                    if let Some((_, _, cbz)) = archive_lru.front_mut() {
+                        let completed = preload_window(
                             cbz,
                             &cache,
                             &out,
@@ -506,7 +629,8 @@ pub fn spawn_reader_worker(
                             &reader_rx,
                             &mut pending,
                         );
-                        if !incognito.load(Ordering::Acquire)
+                        if completed
+                            && !incognito.load(Ordering::Acquire)
                             && let Ok(mut guard) = out.lock()
                             && let Some(path) = guard.active_path.clone()
                         {

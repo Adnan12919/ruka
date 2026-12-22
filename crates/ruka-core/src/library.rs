@@ -74,7 +74,7 @@ impl LibraryFilter {
             Self::All => true,
             Self::Unread => e.last_page == 0,
             Self::Reading => e.last_page > 0 && e.last_page + 1 < e.page_count.max(1),
-            Self::Completed => e.page_count > 0 && e.last_page + 1 >= e.page_count,
+            Self::Completed => e.page_count > 0 && e.last_page > 0 && e.last_page + 1 >= e.page_count,
         }
     }
 }
@@ -168,6 +168,8 @@ pub struct ComicMetadata {
     pub publisher: Option<String>,
     pub genre: Option<String>,
     pub year: Option<u32>,
+    pub web: Option<String>,
+    pub notes: Option<String>,
 }
 
 /// Metadata and reading progress for one CBZ volume in the library.
@@ -317,7 +319,7 @@ impl LibraryIndex {
         } else {
             Cow::Borrowed(trimmed)
         };
-        let mut out: Vec<usize> = (0..self.entries.len())
+        let mut keyed: Vec<(u64, usize)> = (0..self.entries.len())
             .filter(|&i| {
                 let e = &self.entries[i];
                 if !filter.matches(e) {
@@ -330,68 +332,56 @@ impl LibraryIndex {
                 title_l.contains(q.as_ref())
                     || series_l.as_deref().is_some_and(|s| s.contains(q.as_ref()))
             })
+            .map(|i| {
+                let e = &self.entries[i];
+                // Precompute sort keys once (Schwartzian transform) to avoid O(N log N) HashMap lookups.
+                let key = match sort_by {
+                    SortBy::Title => 0,
+                    SortBy::LastRead => timestamp_of(&e.path).0,
+                    SortBy::DateAdded => timestamp_of(&e.path).1,
+                    SortBy::Progress => {
+                        if e.last_page == 0 || e.page_count == 0 {
+                            0
+                        } else {
+                            (((e.last_page + 1).min(e.page_count) * 10_000) / e.page_count) as u64
+                        }
+                    }
+                };
+                (key, i)
+            })
             .collect();
 
-        out.sort_by(|&a, &b| {
+        keyed.sort_by(|&(ka, a), &(kb, b)| {
             let ea = &self.entries[a];
             let eb = &self.entries[b];
             let ord = match sort_by {
                 SortBy::Title => natural_cmp(&ea.title, &eb.title),
-                SortBy::LastRead => {
-                    let ta = timestamp_of(&ea.path).0;
-                    let tb = timestamp_of(&eb.path).0;
-                    ta.cmp(&tb).then_with(|| natural_cmp(&ea.title, &eb.title))
-                }
-                SortBy::DateAdded => {
-                    let ta = timestamp_of(&ea.path).1;
-                    let tb = timestamp_of(&eb.path).1;
-                    ta.cmp(&tb).then_with(|| natural_cmp(&ea.title, &eb.title))
-                }
-                SortBy::Progress => {
-                    let progress_bp = |e: &LibraryEntry| -> usize {
-                        if e.last_page == 0 || e.page_count == 0 {
-                            0
-                        } else {
-                            ((e.last_page + 1).min(e.page_count) * 10_000) / e.page_count
-                        }
-                    };
-                    progress_bp(ea)
-                        .cmp(&progress_bp(eb))
-                        .then_with(|| natural_cmp(&ea.title, &eb.title))
+                SortBy::LastRead | SortBy::DateAdded | SortBy::Progress => {
+                    ka.cmp(&kb).then_with(|| natural_cmp(&ea.title, &eb.title))
                 }
             };
             if ascending { ord } else { ord.reverse() }
         });
-        out
+        keyed.into_iter().map(|(_, i)| i).collect()
     }
 
     /// Return the previous or next volume in the same series (or parent folder), sorted naturally.
+    /// Resolve the previous/next volume in the same series using canonical series grouping and ordering.
     pub fn adjacent_volume(&self, current_path: &Path, next: bool) -> Option<PathBuf> {
         let cur = self.get_by_path(current_path)?;
-        let cur_series = cur.series.as_deref().filter(|s| !s.is_empty());
-        let cur_dir = current_path.parent();
+        let cur_key = canonical_series_key(&entry_series_display_name(cur));
 
         let mut peers: Vec<&LibraryEntry> = self
             .entries
             .iter()
-            .filter(|e| {
-                if let Some(series) = cur_series {
-                    e.series.as_deref() == Some(series)
-                } else {
-                    e.path.parent() == cur_dir
-                }
-            })
+            .filter(|e| canonical_series_key(&entry_series_display_name(e)) == cur_key)
             .collect();
 
         if peers.len() <= 1 {
             return None;
         }
 
-        peers.sort_by(|a, b| {
-            let num_a = a.meta.number.as_deref().unwrap_or(&a.title);
-            let num_b = b.meta.number.as_deref().unwrap_or(&b.title);
-            natural_cmp(num_a, num_b).then_with(|| natural_cmp(&a.title, &b.title))
-        });
+        peers.sort_by(|a, b| cmp_entries_in_series(a, b));
 
         let pos = peers.iter().position(|e| e.path == current_path)?;
         let target_idx = if next {
@@ -436,47 +426,25 @@ impl LibraryIndex {
             if !filter.matches(entry) {
                 continue;
             }
-            let group_ref = entry
-                .series
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    entry
-                        .path
-                        .parent()
-                        .and_then(|p| p.file_name())
-                        .and_then(|n| n.to_str())
-                })
-                .unwrap_or(entry.title.as_str());
-
-            let (ref title_l, ref series_l) = self.search_keys[idx];
-            let key: std::borrow::Cow<'_, str> = if let Some(sl) = series_l.as_deref()
-                && entry.series.as_deref().is_some_and(|s| !s.is_empty())
-            {
-                std::borrow::Cow::Borrowed(sl)
-            } else {
-                std::borrow::Cow::Owned(group_ref.to_ascii_lowercase())
-            };
-            if !q.is_empty() && !key.contains(q.as_ref()) && !title_l.contains(q.as_ref()) {
+            let group_name = entry_series_display_name(entry);
+            let (ref title_l, _) = self.search_keys[idx];
+            let key = canonical_series_key(&group_name);
+            let group_l = group_name.to_ascii_lowercase();
+            if !q.is_empty() && !group_l.contains(q.as_ref()) && !title_l.contains(q.as_ref()) {
                 continue;
             }
-            if let Some((_, indices)) = by_key.get_mut(key.as_ref()) {
+            if let Some((_, indices)) = by_key.get_mut(&key) {
                 indices.push(idx);
             } else {
-                by_key.insert(key.into_owned(), (group_ref.to_owned(), vec![idx]));
+                by_key.insert(key, (group_name.into_owned(), vec![idx]));
             }
         }
 
         let mut groups: Vec<SeriesGroup> = by_key
             .into_values()
             .map(|(name, mut entry_indices)| {
-                entry_indices.sort_by(|&a, &b| {
-                    let ea = &self.entries[a];
-                    let eb = &self.entries[b];
-                    let na = ea.meta.number.as_deref().unwrap_or(&ea.title);
-                    let nb = eb.meta.number.as_deref().unwrap_or(&eb.title);
-                    natural_cmp(na, nb).then_with(|| natural_cmp(&ea.title, &eb.title))
-                });
+                entry_indices
+                    .sort_by(|&a, &b| cmp_entries_in_series(&self.entries[a], &self.entries[b]));
                 let cover_path = self.entries[entry_indices[0]].path.clone();
                 let total_pages = entry_indices.iter().map(|&i| self.entries[i].page_count).sum();
                 let read_pages = entry_indices
@@ -509,26 +477,20 @@ impl LibraryIndex {
 
     /// Collect a single [`SeriesGroup`] matching `name` without grouping unrelated series.
     pub fn series_group_by_name(&self, name: &str) -> Option<SeriesGroup> {
+        let target_key = canonical_series_key(name);
         let mut entry_indices = Vec::new();
         let mut total_pages = 0usize;
         let mut read_pages = 0usize;
+        let mut display_name: Option<String> = None;
         for (idx, entry) in self.entries.iter().enumerate() {
-            let group_ref = entry
-                .series
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    entry
-                        .path
-                        .parent()
-                        .and_then(|p| p.file_name())
-                        .and_then(|n| n.to_str())
-                })
-                .unwrap_or(entry.title.as_str());
-            if group_ref.eq_ignore_ascii_case(name) {
+            let group_name = entry_series_display_name(entry);
+            if canonical_series_key(&group_name) == target_key {
+                if display_name.is_none() {
+                    display_name = Some(group_name.into_owned());
+                }
                 entry_indices.push(idx);
                 total_pages += entry.page_count;
-                if entry.page_count > 0 {
+                if entry.last_page > 0 {
                     read_pages += (entry.last_page + 1).min(entry.page_count);
                 }
             }
@@ -536,12 +498,10 @@ impl LibraryIndex {
         if entry_indices.is_empty() {
             return None;
         }
-        entry_indices.sort_by(|&a, &b| {
-            crate::archive::natural_cmp(&self.entries[a].title, &self.entries[b].title)
-        });
+        entry_indices.sort_by(|&a, &b| cmp_entries_in_series(&self.entries[a], &self.entries[b]));
         let cover_path = self.entries[entry_indices[0]].path.clone();
         Some(SeriesGroup {
-            name: name.to_owned(),
+            name: display_name.unwrap_or_else(|| name.to_owned()),
             cover_path,
             entry_indices,
             total_pages,
@@ -615,8 +575,16 @@ pub fn scan_cbz_folder(root: &Path) -> Vec<PathBuf> {
         }
     }
 
-    found.sort_by(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
-    found
+    // Precompute string keys once to avoid O(N log N) `to_string_lossy()` allocations.
+    let mut keyed: Vec<(String, PathBuf)> = found
+        .into_iter()
+        .map(|p| {
+            let key = p.to_string_lossy().into_owned();
+            (key, p)
+        })
+        .collect();
+    keyed.sort_by(|(ka, _), (kb, _)| natural_cmp(ka, kb));
+    keyed.into_iter().map(|(_, p)| p).collect()
 }
 
 /// Extract `<Title>` and `<Series>` from `ComicInfo.xml` in O(N).
@@ -638,6 +606,8 @@ pub fn parse_comic_info_metadata(xml: &str) -> ComicMetadata {
         publisher: extract_tag(xml, &lower, "publisher"),
         genre: extract_tag(xml, &lower, "genre"),
         year: extract_tag(xml, &lower, "year").and_then(|y| y.parse::<u32>().ok()),
+        web: extract_tag(xml, &lower, "web"),
+        notes: extract_tag(xml, &lower, "notes"),
     }
 }
 
@@ -645,11 +615,36 @@ fn decode_xml_entities(s: &str) -> String {
     if !s.contains('&') {
         return s.to_owned();
     }
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let ent = &after[..semi];
+            let decoded: Option<char> = match ent {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                    u32::from_str_radix(&ent[2..], 16).ok().and_then(char::from_u32)
+                }
+                _ if ent.starts_with('#') => ent[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn extract_tag(xml: &str, lower: &str, tag_lower: &str) -> Option<String> {
@@ -659,6 +654,13 @@ fn extract_tag(xml: &str, lower: &str, tag_lower: &str) -> Option<String> {
     let mut search_from = 0;
     while let Some(rel) = lower[search_from..].find(&open_prefix) {
         let pos = search_from + rel;
+        // Skip matches inside XML comments `<!-- ... -->`.
+        if let Some(comment_rel) = lower[search_from..pos].find("<!--") {
+            let comment_start = search_from + comment_rel + 4;
+            let end_rel = lower[comment_start..].find("-->")?;
+            search_from = comment_start + end_rel + 3;
+            continue;
+        }
         let after_name = pos + open_prefix.len();
         let next_byte = xml.as_bytes().get(after_name).copied()?;
         // Ensure exact tag name match (followed by '>' or whitespace/attributes).
@@ -681,7 +683,10 @@ fn extract_tag(xml: &str, lower: &str, tag_lower: &str) -> Option<String> {
         {
             val = inner.trim();
         }
-        return (!val.is_empty()).then(|| decode_xml_entities(val));
+        if !val.is_empty() {
+            return Some(decode_xml_entities(val));
+        }
+        search_from = end + close.len();
     }
     None
 }
@@ -697,6 +702,237 @@ pub fn normalize_series_name(raw: &str) -> Option<String> {
         out.push_str(word);
     }
     if out.is_empty() { None } else { Some(out) }
+}
+
+/// Strip parenthesized/bracketed release tags like `(Digital)` or `[Group]`.
+fn strip_release_tags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut depth_paren = 0usize;
+    let mut depth_bracket = 0usize;
+    for ch in raw.chars() {
+        match ch {
+            '(' => depth_paren += 1,
+            ')' => depth_paren = depth_paren.saturating_sub(1),
+            '[' => depth_bracket += 1,
+            ']' => depth_bracket = depth_bracket.saturating_sub(1),
+            _ if depth_paren == 0 && depth_bracket == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+const VOLUME_CHAPTER_MARKERS: &[&str] = &[
+    "volume ", "volume", "vol. ", "vol.", "vol ", "vol", "omnibus ", "tome ", "book ", "book",
+    "bk. ", "bk.", "bk ", "part ", "part", "pt. ", "pt.", "pt ", "issue ", "issue", "no. ", "no.",
+    "episode ", "ep. ", "ep ", "chapter ", "chapter", "ch. ", "ch.", "ch ", "ch", "v. ", "v.",
+    "v", "c. ", "c.", "c", "#", "第",
+];
+
+/// Canonical case- and punctuation-insensitive key used to merge equivalent series names
+/// (e.g. `"Berserk:"`, `"berserk"`, `"Berserk"` all map to `"berserk"`).
+pub fn canonical_series_key(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut last_space = true;
+    for ch in name.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            last_space = false;
+        } else if !last_space && (ch.is_whitespace() || matches!(ch, '_' | '-' | '–' | '—' | ':' | '.'))
+        {
+            out.push(' ');
+            last_space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    if out.is_empty() {
+        name.trim().to_ascii_lowercase()
+    } else {
+        out
+    }
+}
+
+/// Replace filename underscores and dots (when not between digits) with spaces so
+/// titles like `"Naruto_Vol_01"` or `"Bleach.v03"` infer cleanly.
+fn normalize_separators_for_inference(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch == '_' {
+            out.push(' ');
+        } else if ch == '.' {
+            let prev_digit = i > 0 && chars[i - 1].is_ascii_digit();
+            let next_digit = i + 1 < chars.len() && chars[i + 1].is_ascii_digit();
+            if prev_digit && next_digit {
+                out.push('.');
+            } else {
+                out.push(' ');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn parse_leading_number_f64(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    let mut end = 0usize;
+    let mut seen_dot = false;
+    for (i, ch) in trimmed.char_indices() {
+        if ch.is_ascii_digit() {
+            end = i + ch.len_utf8();
+        } else if ch == '.' && !seen_dot && end > 0 {
+            seen_dot = true;
+            end = i + 1;
+        } else {
+            break;
+        }
+    }
+    let slice = trimmed[..end].trim_end_matches('.');
+    if slice.is_empty() {
+        return None;
+    }
+    slice.parse::<f64>().ok().filter(|&n| n.is_finite() && n > 0.0)
+}
+
+/// Extract a numeric volume/chapter sort key from `meta.number` or `title` (`12.5` > `12`).
+pub fn entry_sort_number(entry: &LibraryEntry) -> Option<f64> {
+    if let Some(num) = entry.meta.number.as_deref()
+        && let Some(n) = parse_leading_number_f64(num)
+    {
+        return Some(n);
+    }
+    let cleaned = strip_release_tags(&entry.title);
+    let lower = cleaned.to_ascii_lowercase();
+    for &marker in VOLUME_CHAPTER_MARKERS {
+        let mut from = 0usize;
+        while let Some(rel) = lower[from..].find(marker) {
+            let pos = from + rel;
+            let before_ok = pos == 0 || !lower.as_bytes()[pos - 1].is_ascii_alphanumeric();
+            let after = pos + marker.len();
+            if before_ok
+                && let Some(n) = parse_leading_number_f64(&lower[after..])
+            {
+                return Some(n);
+            }
+            from = after;
+        }
+    }
+    // Fallback: last standalone 1-3 digit number (skips 4-digit release years like 1989).
+    let mut last: Option<f64> = None;
+    let mut i = 0usize;
+    let bytes = lower.as_bytes();
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            if let Some(n) = parse_leading_number_f64(&lower[start..i]) {
+                let int_part = n.trunc() as u64;
+                if !(1900..=2100).contains(&int_part) {
+                    last = Some(n);
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    last
+}
+
+/// Compare two volumes within a series: numeric volume/chapter order first, then natural title.
+pub fn cmp_entries_in_series(a: &LibraryEntry, b: &LibraryEntry) -> std::cmp::Ordering {
+    match (entry_sort_number(a), entry_sort_number(b)) {
+        (Some(na), Some(nb)) => na
+            .partial_cmp(&nb)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| natural_cmp(&a.title, &b.title)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => natural_cmp(&a.title, &b.title),
+    }
+}
+
+/// Infer the base series name from a volume/chapter title when `ComicInfo.xml` `<Series>` is absent.
+/// Returns `None` if the title is purely numeric/chapter (e.g. `"01"`, `"Ch. 03"`).
+pub fn infer_series_name_from_title(title: &str) -> Option<String> {
+    let cleaned = normalize_separators_for_inference(&strip_release_tags(title));
+    let lower = cleaned.to_ascii_lowercase();
+
+    let mut cut: Option<usize> = None;
+    for &marker in VOLUME_CHAPTER_MARKERS {
+        let mut from = 0usize;
+        while let Some(rel) = lower[from..].find(marker) {
+            let pos = from + rel;
+            let before_ok = pos == 0 || !lower.as_bytes()[pos - 1].is_ascii_alphanumeric();
+            let after = pos + marker.len();
+            if before_ok && parse_leading_number_f64(&lower[after..]).is_some() {
+                cut = Some(cut.map_or(pos, |c| c.min(pos)));
+            }
+            from = after;
+        }
+    }
+
+    let base_raw = if let Some(idx) = cut {
+        &cleaned[..idx]
+    } else {
+        // Strip a single trailing standalone 1-3 digit volume number separated by space or dash
+        // (e.g. "One Piece 01", "Berserk-02", "Akira - 03").
+        let trimmed = cleaned.trim_end();
+        if let Some((head, tail)) = trimmed.rsplit_once([' ', '-', '–', '—'])
+            && !head.trim_end().is_empty()
+            && let Some(n) = parse_leading_number_f64(tail)
+            && !(1900..=2100).contains(&(n.trunc() as u64))
+            && tail.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        {
+            head
+        } else {
+            return None;
+        }
+    };
+
+    let base = base_raw
+        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '–' | '—' | '_' | '.' | ':'));
+    if base.chars().filter(|c| c.is_alphanumeric()).count() >= 2
+        && base.chars().any(char::is_alphabetic)
+    {
+        Some(base.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Canonical display name for the series an entry belongs to:
+/// 1. Explicit `entry.series` (`ComicInfo.xml` or user's **Set Series…** override).
+/// 2. Inferred series name from the volume title (groups flat folders like `~/Downloads` properly).
+/// 3. Parent directory name when the title is purely numeric/chapter (e.g. `Manga/Akira/01.cbz`).
+/// 4. The entry title itself so unrelated standalone books never collapse into `"Downloads"`.
+pub fn entry_series_display_name(entry: &LibraryEntry) -> Cow<'_, str> {
+    if let Some(series) = entry.series.as_deref().filter(|s| !s.trim().is_empty()) {
+        return Cow::Borrowed(series);
+    }
+    if let Some(inferred) = infer_series_name_from_title(&entry.title) {
+        return Cow::Owned(inferred);
+    }
+    let title_has_words = entry.title.chars().any(|c| c.is_alphabetic())
+        && entry.title.chars().filter(|c| c.is_alphanumeric()).count() >= 4;
+    if !title_has_words
+        && let Some(dir) = entry
+            .path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.trim().is_empty())
+    {
+        return Cow::Borrowed(dir);
+    }
+    Cow::Borrowed(entry.title.as_str())
 }
 
 /// Format a UNIX epoch timestamp (seconds) as a concise UTC `YYYY-MM-DD HH:MM UTC` string
@@ -934,6 +1170,143 @@ mod tests {
         let single = idx.series_group_by_name("alpha").expect("alpha series");
         assert_eq!(single.entry_indices.len(), 1);
         assert_eq!(single.total_pages, 100);
+        assert_eq!(single.read_pages, 26);
+        assert_eq!(
+            idx.series_group_by_name("beta").expect("beta series").read_pages,
+            0
+        );
         assert!(idx.series_group_by_name("Missing").is_none());
+
+        // Single-page unread archive must match Unread only, not Completed.
+        let one_page = LibraryEntry {
+            path: PathBuf::from("/manga/one.cbz"),
+            title: "One Page".into(),
+            page_count: 1,
+            last_page: 0,
+            ..Default::default()
+        };
+        assert!(LibraryFilter::Unread.matches(&one_page));
+        assert!(!LibraryFilter::Completed.matches(&one_page));
+    }
+
+    #[test]
+    fn infers_series_in_flat_folders_and_sorts_volumes_numerically() {
+        let mut idx = LibraryIndex::default();
+        for (file, title) in [
+            ("berserk_v10.cbz", "Berserk v10"),
+            ("berserk_v02.cbz", "Berserk v02 (Digital) [Group]"),
+            ("berserk_v12.5.cbz", "Berserk v12.5"),
+            ("berserk_v01.cbz", "Berserk v01"),
+            ("akira_01.cbz", "Akira 01"),
+            ("lone_wolf.cbz", "Lone Wolf"),
+        ] {
+            idx.upsert(LibraryEntry {
+                path: PathBuf::from(format!("/home/user/Downloads/{file}")),
+                title: title.into(),
+                series: None,
+                page_count: 100,
+                ..Default::default()
+            });
+        }
+        // Purely numeric filenames in a dedicated folder fall back to folder name.
+        idx.upsert(LibraryEntry {
+            path: PathBuf::from("/manga/Blame/01.cbz"),
+            title: "01".into(),
+            series: None,
+            page_count: 50,
+            ..Default::default()
+        });
+        idx.upsert(LibraryEntry {
+            path: PathBuf::from("/manga/Blame/02.cbz"),
+            title: "02".into(),
+            series: None,
+            page_count: 50,
+            ..Default::default()
+        });
+
+        let groups = idx.series_groups("", true);
+        let names: Vec<&str> = groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, vec!["Akira", "Berserk", "Blame", "Lone Wolf"]);
+
+        let berserk = idx.series_group_by_name("Berserk").expect("berserk group");
+        let titles: Vec<&str> = berserk
+            .entry_indices
+            .iter()
+            .filter_map(|&i| idx.get(i).map(|e| e.title.as_str()))
+            .collect();
+        assert_eq!(
+            titles,
+            vec![
+                "Berserk v01",
+                "Berserk v02 (Digital) [Group]",
+                "Berserk v10",
+                "Berserk v12.5",
+            ]
+        );
+        let blame = idx.series_group_by_name("Blame").expect("blame group");
+        assert_eq!(blame.entry_indices.len(), 2);
+    }
+
+    #[test]
+    fn comic_info_skips_comments_and_decodes_numeric_entities() {
+        let xml = r#"<ComicInfo>
+            <!-- <Title>Fake Comment Title</Title> -->
+            <Title></Title>
+            <Title>Hero&#39;s &#x26; Friend</Title>
+        </ComicInfo>"#;
+        let meta = parse_comic_info_metadata(xml);
+        assert_eq!(meta.title.as_deref(), Some("Hero's & Friend"));
+    }
+
+    #[test]
+    fn adjacent_volume_matches_series_case_insensitively() {
+        let mut idx = LibraryIndex::default();
+        idx.upsert(LibraryEntry {
+            path: PathBuf::from("/a/v1.cbz"),
+            title: "Vol 1".into(),
+            series: Some("Dungeon".into()),
+            page_count: 10,
+            ..Default::default()
+        });
+        idx.upsert(LibraryEntry {
+            path: PathBuf::from("/b/v2.cbz"),
+            title: "Vol 2".into(),
+            series: Some("dungeon".into()),
+            page_count: 10,
+            ..Default::default()
+        });
+        assert_eq!(
+            idx.adjacent_volume(Path::new("/a/v1.cbz"), true),
+            Some(PathBuf::from("/b/v2.cbz"))
+        );
+    }
+
+    #[test]
+    fn infer_series_handles_underscores_dots_dashes_and_punctuation() {
+        assert_eq!(infer_series_name_from_title("Naruto_Vol_01").as_deref(), Some("Naruto"));
+        assert_eq!(infer_series_name_from_title("Bleach.v03").as_deref(), Some("Bleach"));
+        assert_eq!(infer_series_name_from_title("Berserk-02").as_deref(), Some("Berserk"));
+        assert_eq!(infer_series_name_from_title("Akira Omnibus 01").as_deref(), Some("Akira"));
+        assert_eq!(infer_series_name_from_title("Vagabond Book 3").as_deref(), Some("Vagabond"));
+        assert_eq!(canonical_series_key("Berserk:"), canonical_series_key("berserk"));
+        assert_eq!(canonical_series_key("One_Piece - "), canonical_series_key("One Piece"));
+
+        let mut idx = LibraryIndex::default();
+        for (p, t) in [
+            ("/d/naruto_1.cbz", "Naruto_Vol_01"),
+            ("/d/naruto_2.cbz", "Naruto Vol 02"),
+            ("/d/naruto_3.cbz", "Naruto-03"),
+        ] {
+            idx.upsert(LibraryEntry {
+                path: PathBuf::from(p),
+                title: t.into(),
+                series: None,
+                page_count: 20,
+                ..Default::default()
+            });
+        }
+        let groups = idx.series_groups("", true);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].entry_indices.len(), 3);
     }
 }

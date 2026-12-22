@@ -1,16 +1,20 @@
 //! Application state, settings enums, persistence snapshots, and domain actions.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use ruka_core::cache_store::{
+    AniListCache, anilist_metadata_path, is_stale,
+};
 use ruka_core::input::{ExCommand, InputMode, VimState, parse_ex_command};
 use ruka_core::library::{
-    CardSize, LibraryFilter, LibraryIndex, SeriesGroup, SortBy, normalize_series_name,
+    CardSize, LibraryFilter, LibraryIndex, SeriesGroup, SortBy, canonical_series_key,
+    normalize_series_name,
 };
 use rune_core::{FxHashMap, FxHashSet};
 use ruka_core::persistence::{
@@ -25,14 +29,22 @@ use ruka_core::themes::{
     BuiltinTheme, CustomTheme, ReaderBackdrop, find_builtin_theme, load_custom_themes,
     themes_toml_path,
 };
+use ruka_core::security::{AppLockConfig, hash_passcode, verify_passcode};
+use ruka_core::tracker::{
+    AniListSeriesDetails, AniListViewer, FuzzyDate, PendingTrackerUpdate, SeriesTrackerBinding,
+    SyncUnit, TrackerMedia, TrackerMediaStatus, TrackerProviderKind,
+    clean_series_search_query, compute_tracker_update, delete_tracker_token,
+    detect_volume_or_chapter_number, enqueue_tracker_update, extract_comic_info_tracker_id,
+};
 use ruka_ui::icons;
 use ruka_ui::shell::{NavSection, ShellState};
 use ruka_ui::theme::CardRounding;
 use rune::{Image, ImageCache, PointerPress, TextEdit, Waker};
 use rune_kit::shell::PaneState;
 use rune_kit::zoom_pan::ZoomPanView;
-use rune_kit::{SelectState, ZoomPan};
+use rune_kit::{DrawerState, SelectState, ZoomPan};
 
+use crate::tracker_worker::TrackerCmd;
 use crate::watcher::FsWatcherService;
 
 /// Commands sent from the UI thread to the dedicated reader/page worker.
@@ -44,8 +56,10 @@ pub enum ReaderCmd {
 /// Commands sent from the UI thread to the multi-threaded import coordinator.
 pub enum ImportCmd {
     ImportFiles(Vec<PathBuf>),
+    ReindexFiles(Vec<PathBuf>),
     ScanFolder(PathBuf),
     RefreshStats,
+    ClearCoverCache,
 }
 
 /// Results posted back from the background CBZ workers.
@@ -57,6 +71,7 @@ pub struct WorkerOut {
     pub current_page: usize,
     pub archive_loaded: bool,
     pub pages: FxHashMap<usize, Image>,
+    pub page_bytes: FxHashMap<usize, u64>,
     pub probed_dims: FxHashMap<usize, (u32, u32)>,
     /// Monotonic counter bumped whenever `probed_dims` or `pages` changes, keeping
     /// `SpreadPlan` cache hits O(1) on steady frames.
@@ -65,12 +80,48 @@ pub struct WorkerOut {
     pub active_cancel: Option<Arc<AtomicBool>>,
     pub library: LibraryIndex,
     pub covers: FxHashMap<PathBuf, Image>,
+    pub cover_lru: VecDeque<PathBuf>,
     pub missing_paths: FxHashSet<PathBuf>,
     pub series_overrides: FxHashMap<PathBuf, String>,
     pub added_timestamps: Vec<(PathBuf, u64)>,
     pub cover_cache_bytes: u64,
     pub import_in_flight: usize,
     pub error: Option<String>,
+    pub tracker_search_results: Vec<TrackerMedia>,
+    pub tracker_search_covers: HashMap<u64, rune::Image>,
+    pub tracker_search_busy: bool,
+    pub tracker_status: Option<String>,
+    pub tracker_synced_queue: Option<Vec<PendingTrackerUpdate>>,
+    pub tracker_sync_toast: Option<String>,
+    pub tracker_auth_expired: bool,
+    pub tracker_oauth_url: Option<String>,
+    pub tracker_oauth_connected: Option<TrackerProviderKind>,
+    pub tracker_details: HashMap<u64, AniListSeriesDetails>,
+    pub tracker_details_fetched_at: HashMap<u64, u64>,
+    pub tracker_details_in_flight: HashSet<u64>,
+    pub anilist_viewer: Option<AniListViewer>,
+    pub anilist_avatar: Option<rune::Image>,
+    pub anilist_stats: Option<ruka_core::tracker::AniListStats>,
+    pub anilist_anime_list: Vec<ruka_core::tracker::AniListListItem>,
+    pub anilist_manga_list: Vec<ruka_core::tracker::AniListListItem>,
+    pub anilist_hub_fetched_at: u64,
+    pub anilist_browse_results: Vec<ruka_core::tracker::AniListListItem>,
+    pub anilist_browse_kind: ruka_core::tracker::AniListMediaKind,
+    pub anilist_hub_loading: bool,
+    pub anilist_browse_loading: bool,
+    pub anilist_hub_error: Option<String>,
+    pub anilist_hub_covers: HashMap<u64, rune::Image>,
+    pub anilist_banners: HashMap<u64, rune::Image>,
+    pub anilist_banners_in_flight: HashSet<u64>,
+    pub anilist_banner_checked: HashSet<u64>,
+}
+
+/// Active tab inside the native AniList Hub view.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AniListHubTab {
+    #[default]
+    MyList,
+    Discover,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -79,16 +130,18 @@ pub enum SettingsTab {
     Appearance,
     Reader,
     Libraries,
+    Trackers,
     Shortcuts,
     About,
 }
 
 impl SettingsTab {
     #[cfg(test)]
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Appearance,
         Self::Reader,
         Self::Libraries,
+        Self::Trackers,
         Self::Shortcuts,
         Self::About,
     ];
@@ -98,6 +151,7 @@ impl SettingsTab {
             Self::Appearance => "Appearance",
             Self::Reader => "Reader",
             Self::Libraries => "Library & Storage",
+            Self::Trackers => "Trackers & Lock",
             Self::Shortcuts => "Shortcuts",
             Self::About => "About & System",
         }
@@ -108,6 +162,7 @@ impl SettingsTab {
             Self::Appearance => "Theme mode, color presets, reader backdrop, and custom themes",
             Self::Reader => "Reading direction, fit mode, spreads, webtoon, and input mode",
             Self::Libraries => "Library layout, watched folders, cache, and remote sources",
+            Self::Trackers => "AniList sync, series bindings, and App Lock",
             Self::Shortcuts => "Active keyboard bindings grouped by category",
             Self::About => "Version, paths, memory budget, and desktop integration",
         }
@@ -118,6 +173,7 @@ impl SettingsTab {
             Self::Appearance => &icons::PALETTE,
             Self::Reader => &icons::READER,
             Self::Libraries => &icons::FOLDER_OPEN,
+            Self::Trackers => &icons::STAR,
             Self::Shortcuts => &icons::KEYBOARD,
             Self::About => &icons::INFO,
         }
@@ -132,23 +188,62 @@ pub enum ConfirmAction {
     RemoveBooks(Vec<PathBuf>),
 }
 
+/// Non-blocking AniList sync confirmation shown as an actionable corner toast after
+/// closing a finished book or switching to another volume (never blocks the last page).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSyncPrompt {
+    pub series_name: String,
+    pub update: PendingTrackerUpdate,
+}
+
 #[derive(Default)]
 pub struct LibraryQueryCache {
-    pub lib_version: u64,
-    pub progress_version: u64,
-    pub query: String,
-    pub sort_by: SortBy,
-    pub sort_asc: bool,
-    pub filter: LibraryFilter,
-    pub indices: Vec<usize>,
     pub series_lib_version: u64,
+    pub counts_lib_version: u64,
+    pub counts_progress_version: u64,
+    pub counts: (usize, usize, usize, usize),
     pub series_query: String,
     pub series_sort_asc: bool,
     pub series_filter: LibraryFilter,
     pub series_groups: Rc<[SeriesGroup]>,
     pub continue_lib_version: u64,
     pub continue_progress_version: u64,
-    pub continue_indices: Vec<usize>,
+    pub continue_indices: Rc<[usize]>,
+}
+
+/// Which library grid owns the currently active desktop marquee drag.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MarqueeScope {
+    #[default]
+    Series,
+    Volumes,
+}
+
+/// Active desktop-only rubber-band (marquee) selection rectangle in grid-container local coords.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MarqueeState {
+    pub scope: MarqueeScope,
+    pub start: [f32; 2],
+    pub current: [f32; 2],
+    pub additive: bool,
+    pub active: bool,
+}
+
+impl MarqueeState {
+    /// Returns normalized `(left, top, width, height)`.
+    pub fn rect(&self) -> (f32, f32, f32, f32) {
+        let x0 = self.start[0].min(self.current[0]);
+        let y0 = self.start[1].min(self.current[1]);
+        let x1 = self.start[0].max(self.current[0]);
+        let y1 = self.start[1].max(self.current[1]);
+        (x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+    }
+
+    pub fn moved_enough(&self) -> bool {
+        let dx = self.current[0] - self.start[0];
+        let dy = self.current[1] - self.start[1];
+        (dx * dx + dy * dy) >= 36.0
+    }
 }
 
 /// Shared reference-counted `Kit` variants cached once per theme/env change so `view()`,
@@ -156,7 +251,6 @@ pub struct LibraryQueryCache {
 #[derive(Clone)]
 pub struct CachedKits {
     pub main: Rc<rune_kit::Kit>,
-    pub glass: Rc<rune_kit::Kit>,
     pub dialog: Rc<rune_kit::Kit>,
     pub neutral: Rc<rune_kit::Kit>,
 }
@@ -183,6 +277,7 @@ pub struct KitCacheKey {
     pub compositor_blur: bool,
     pub reduced_transparency: bool,
     pub increased_contrast: bool,
+    pub touch_controls: bool,
     pub builtin_theme: String,
     pub custom_theme: Option<String>,
     pub custom_themes_gen: u64,
@@ -193,7 +288,7 @@ pub struct State {
     pub reading: bool,
     pub settings_open: bool,
     pub help_open: bool,
-    pub bookmarks_drawer_open: bool,
+    pub bookmarks_drawer: DrawerState,
     pub incognito: bool,
     pub incognito_flag: Arc<AtomicBool>,
     pub settings_tab: SettingsTab,
@@ -239,7 +334,11 @@ pub struct State {
     pub custom_themes: Vec<CustomTheme>,
     pub custom_themes_error: Option<String>,
     pub selected_series: Option<String>,
+    pub selected_series_keys: HashSet<String>,
     pub selected_paths: HashSet<PathBuf>,
+    pub marquee: Option<MarqueeState>,
+    pub marquee_seed_series: HashSet<String>,
+    pub marquee_seed_paths: HashSet<PathBuf>,
     pub library_menu: Option<(PointerPress, PathBuf)>,
     pub series_menu: Option<(PointerPress, String)>,
     pub details_path: Option<PathBuf>,
@@ -265,7 +364,39 @@ pub struct State {
     pub save_dirty: Cell<bool>,
     pub save_dirty_at: Cell<Option<Instant>>,
     pub remote_sources: Vec<RemoteSourceConfig>,
+    pub app_lock: Option<AppLockConfig>,
+    pub app_locked: bool,
+    pub lock_input: TextEdit,
+    pub lock_error: Option<String>,
+    pub lock_setup_input: TextEdit,
+    pub lock_setup_error: Option<String>,
+    pub anilist_client_id: String,
+    pub anilist_connected: bool,
+    pub anilist_tab: AniListHubTab,
+    pub anilist_media_kind: ruka_core::tracker::AniListMediaKind,
+    pub anilist_status_filter: Option<ruka_core::tracker::AniListListStatus>,
+    pub anilist_search_edit: TextEdit,
+    pub anilist_selected_item: Option<ruka_core::tracker::AniListListItem>,
+    pub synopsis_expanded: bool,
+    pub anilist_hub_requested_keys: HashSet<(ruka_core::tracker::AniListMediaKind, Option<ruka_core::tracker::AniListListStatus>)>,
+    pub anilist_browse_requested_kinds: HashSet<ruka_core::tracker::AniListMediaKind>,
+    pub tracker_bindings: HashMap<String, SeriesTrackerBinding>,
+    pub tracker_queue: Vec<PendingTrackerUpdate>,
+    pub prompted_completion_paths: HashSet<PathBuf>,
+    pub pending_sync_prompt: Option<PendingSyncPrompt>,
+    pub active_sync_prompt: Option<PendingSyncPrompt>,
+    pub sync_prompt_until: Option<Instant>,
+    pub sync_prompt_paused: bool,
+    pub sync_prompt_remaining: Duration,
+    pub link_dialog_series: Option<String>,
+    pub link_provider: TrackerProviderKind,
+    pub link_unit: SyncUnit,
+    pub link_search_edit: TextEdit,
+    pub tracker_tx: Option<mpsc::Sender<TrackerCmd>>,
     pub reader_menu: Option<PointerPress>,
+    pub scrubber_hovered: bool,
+    pub auto_hide_toolbar: bool,
+    pub toolbar_hovered: bool,
     pub cache: Option<Arc<ImageCache>>,
     pub waker: Option<Waker>,
     pub worker_dirty: Arc<AtomicBool>,
@@ -284,7 +415,7 @@ impl Default for State {
             reading: false,
             settings_open: false,
             help_open: false,
-            bookmarks_drawer_open: false,
+            bookmarks_drawer: DrawerState::new(),
             incognito: false,
             incognito_flag: Arc::new(AtomicBool::new(false)),
             settings_tab: SettingsTab::default(),
@@ -318,7 +449,7 @@ impl Default for State {
             pending_zoom_restore: None,
             pending_fit_apply: false,
             webtoon_gapless: true,
-            group_series: false,
+            group_series: true,
             card_size: CardSize::default(),
             sort_by: SortBy::Title,
             library_filter: LibraryFilter::All,
@@ -330,7 +461,11 @@ impl Default for State {
             custom_themes: Vec::new(),
             custom_themes_error: None,
             selected_series: None,
+            selected_series_keys: HashSet::new(),
             selected_paths: HashSet::new(),
+            marquee: None,
+            marquee_seed_series: HashSet::new(),
+            marquee_seed_paths: HashSet::new(),
             library_menu: None,
             series_menu: None,
             details_path: None,
@@ -356,7 +491,39 @@ impl Default for State {
             save_dirty: Cell::new(false),
             save_dirty_at: Cell::new(None),
             remote_sources: Vec::new(),
+            app_lock: None,
+            app_locked: false,
+            lock_input: TextEdit::default(),
+            lock_error: None,
+            lock_setup_input: TextEdit::default(),
+            lock_setup_error: None,
+            anilist_client_id: String::new(),
+            anilist_connected: false,
+            anilist_tab: AniListHubTab::MyList,
+            anilist_media_kind: ruka_core::tracker::AniListMediaKind::Manga,
+            anilist_status_filter: None,
+            anilist_search_edit: TextEdit::default(),
+            anilist_selected_item: None,
+            synopsis_expanded: false,
+            anilist_hub_requested_keys: HashSet::new(),
+            anilist_browse_requested_kinds: HashSet::new(),
+            tracker_bindings: HashMap::new(),
+            tracker_queue: Vec::new(),
+            prompted_completion_paths: HashSet::new(),
+            pending_sync_prompt: None,
+            active_sync_prompt: None,
+            sync_prompt_until: None,
+            sync_prompt_paused: false,
+            sync_prompt_remaining: Duration::ZERO,
+            link_dialog_series: None,
+            link_provider: TrackerProviderKind::AniList,
+            link_unit: SyncUnit::Volume,
+            link_search_edit: TextEdit::default(),
+            tracker_tx: None,
             reader_menu: None,
+            scrubber_hovered: false,
+            auto_hide_toolbar: false,
+            toolbar_hovered: false,
             cache: None,
             waker: None,
             worker_dirty: Arc::new(AtomicBool::new(false)),
@@ -372,7 +539,9 @@ impl Default for State {
 
 impl Drop for State {
     fn drop(&mut self) {
-        self.flush_save();
+        if self.save_dirty.get() {
+            self.flush_save();
+        }
     }
 }
 
@@ -401,6 +570,9 @@ impl State {
             watch_folders: self.watch_folders,
             webtoon_padding: self.webtoon_padding,
             spread_ratio_threshold: self.spread_ratio_threshold,
+            app_lock: self.app_lock.clone(),
+            anilist_client_id: self.anilist_client_id.clone(),
+            auto_hide_toolbar: self.auto_hide_toolbar,
         }
     }
 
@@ -421,7 +593,11 @@ impl State {
         self.card_rounding = CardRounding::from_index(settings.card_rounding as usize);
         self.first_page_is_cover = settings.first_page_is_cover;
         self.remember_zoom = settings.remember_zoom;
-        self.zoom_level = settings.zoom_level.clamp(0.25, 8.0);
+        self.zoom_level = if settings.zoom_level.is_finite() {
+            settings.zoom_level.clamp(0.25, 8.0)
+        } else {
+            1.0
+        };
         self.webtoon_gapless = settings.webtoon_gapless;
         self.group_series = settings.group_series;
         self.card_size = settings.card_size;
@@ -433,8 +609,466 @@ impl State {
         self.builtin_theme = settings.builtin_theme;
         self.custom_theme = settings.custom_theme;
         self.watch_folders = settings.watch_folders;
-        self.webtoon_padding = settings.webtoon_padding.clamp(0.0, 240.0);
-        self.spread_ratio_threshold = settings.spread_ratio_threshold.clamp(1.0, 2.5);
+        self.webtoon_padding = if settings.webtoon_padding.is_finite() {
+            settings.webtoon_padding.clamp(0.0, 240.0)
+        } else {
+            0.0
+        };
+        self.spread_ratio_threshold = if settings.spread_ratio_threshold.is_finite() {
+            settings.spread_ratio_threshold.clamp(1.0, 2.5)
+        } else {
+            DEFAULT_SPREAD_RATIO_THRESHOLD
+        };
+        self.app_lock = settings.app_lock;
+        self.anilist_client_id = settings.anilist_client_id;
+        self.auto_hide_toolbar = settings.auto_hide_toolbar;
+    }
+
+    pub fn enable_app_lock(&mut self) {
+        let pass = self.lock_setup_input.text.clone();
+        match hash_passcode(&pass) {
+            Ok(cfg) => {
+                self.app_lock = Some(cfg);
+                self.lock_setup_input = TextEdit::default();
+                self.lock_setup_error = None;
+                self.show_toast("App Lock enabled");
+                self.schedule_save();
+            }
+            Err(err) => {
+                self.lock_setup_error = Some(err.to_string());
+            }
+        }
+    }
+
+    pub fn disable_app_lock(&mut self) {
+        self.app_lock = None;
+        self.app_locked = false;
+        self.lock_input = TextEdit::default();
+        self.lock_error = None;
+        self.lock_setup_error = None;
+        self.show_toast("App Lock disabled");
+        self.schedule_save();
+    }
+
+    pub fn lock_app(&mut self) {
+        if self.app_lock.is_some() {
+            self.app_locked = true;
+            self.lock_input = TextEdit::default();
+            self.lock_error = None;
+            self.settings_open = false;
+            self.vim.clear_pending();
+        }
+    }
+
+    pub fn attempt_unlock(&mut self) -> bool {
+        let Some(ref cfg) = self.app_lock else {
+            self.app_locked = false;
+            return true;
+        };
+        if verify_passcode(&self.lock_input.text, cfg) {
+            self.app_locked = false;
+            self.lock_input = TextEdit::default();
+            self.lock_error = None;
+            true
+        } else {
+            self.lock_error = Some("Incorrect passcode".to_owned());
+            self.lock_input = TextEdit::default();
+            false
+        }
+    }
+
+    pub fn effective_anilist_client_id(&self) -> String {
+        if !self.anilist_client_id.trim().is_empty() {
+            return self.anilist_client_id.trim().to_owned();
+        }
+        if let Some(env_id) = option_env!("RUKA_ANILIST_CLIENT_ID")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return env_id.to_owned();
+        }
+        ruka_core::tracker::DEFAULT_ANILIST_CLIENT_ID.to_owned()
+    }
+
+    pub fn disconnect_tracker(&mut self, provider: TrackerProviderKind) {
+        let _ = delete_tracker_token(provider);
+        match provider {
+            TrackerProviderKind::AniList => self.anilist_connected = false,
+        }
+        if let Ok(mut out) = self.out.lock() {
+            out.anilist_viewer = None;
+            out.anilist_avatar = None;
+            out.anilist_stats = None;
+            out.anilist_manga_list.clear();
+            out.anilist_anime_list.clear();
+            out.anilist_hub_fetched_at = 0;
+        }
+        if let Some(tx) = &self.tracker_tx {
+            let _ = tx.send(TrackerCmd::ClearAccountCache);
+        }
+        self.show_toast(format!("Disconnected from {}", provider.label()));
+    }
+
+    pub fn request_anilist_viewer(&self) {
+        if let Some(tx) = &self.tracker_tx {
+            let _ = tx.send(TrackerCmd::FetchViewer);
+        }
+    }
+
+    /// Lookup a tracker binding by series name using `canonical_series_key` first,
+    /// with fallback to legacy `to_ascii_lowercase()` keys for backward compatibility.
+    pub fn lookup_tracker_binding(&self, series_name: &str) -> Option<&SeriesTrackerBinding> {
+        let canon = canonical_series_key(series_name);
+        self.tracker_bindings
+            .get(&canon)
+            .or_else(|| self.tracker_bindings.get(&series_name.to_ascii_lowercase()))
+    }
+
+    /// Canonical entry point for opening a Series Details view.
+    /// Shows cached AniList details immediately and silently refreshes if missing or >= 24h old.
+    pub fn open_series(&mut self, name: String) {
+        if self.shell.is_compact() {
+            self.shell.sidebar.set_open(false);
+        }
+        let media_id = self.lookup_tracker_binding(&name).map(|b| b.media_id);
+        self.selected_series = Some(name);
+        self.selected_paths.clear();
+        self.synopsis_expanded = false;
+        self.shell.select(NavSection::Library);
+        if let Some(id) = media_id {
+            self.request_series_details(id);
+            let banner_url = self
+                .out
+                .lock()
+                .ok()
+                .and_then(|o| o.tracker_details.get(&id).and_then(|d| d.banner_url.clone()));
+            if let Some(url) = banner_url {
+                self.request_banner(id, &url, true);
+            }
+        }
+    }
+
+    /// Hydrate cached AniList viewer, stats, lists, and series details from XDG cache
+    /// before frame 1. Returns the loaded cache so the tracker worker can reuse it.
+    pub fn hydrate_anilist_cache(&mut self) -> AniListCache {
+        let cache = AniListCache::load_from(&anilist_metadata_path());
+        if let Ok(mut out) = self.out.lock() {
+            if let Some(v) = &cache.viewer {
+                out.anilist_viewer = Some(v.data.clone());
+            }
+            if let Some(st) = &cache.stats {
+                out.anilist_stats = Some(st.data);
+            }
+            if let Some(list) = &cache.manga_list {
+                out.anilist_manga_list = list.data.clone();
+            }
+            if let Some(list) = &cache.anime_list {
+                out.anilist_anime_list = list.data.clone();
+            }
+            let hub_ts = [
+                cache.stats.as_ref().map(|e| e.fetched_at_epoch_secs),
+                cache.manga_list.as_ref().map(|e| e.fetched_at_epoch_secs),
+                cache.anime_list.as_ref().map(|e| e.fetched_at_epoch_secs),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(0);
+            out.anilist_hub_fetched_at = hub_ts;
+            for (&id, entry) in &cache.details {
+                out.tracker_details.insert(id, entry.data.clone());
+                out.tracker_details_fetched_at
+                    .insert(id, entry.fetched_at_epoch_secs);
+            }
+        }
+        cache
+    }
+
+    pub fn open_link_dialog(&mut self, series_name: String) {
+        let mut query = clean_series_search_query(&series_name);
+        let mut provider = self.link_provider;
+        let mut unit = SyncUnit::Volume;
+        if let Some(existing) = self.lookup_tracker_binding(&series_name) {
+            provider = existing.provider;
+            unit = existing.sync_unit;
+        } else if let Ok(out) = self.out.lock()
+            && let Some(group) = out.library.series_group_by_name(&series_name)
+            && let Some(&first_idx) = group.entry_indices.first()
+            && let Some(entry) = out.library.get(first_idx)
+            && let Some((detected_provider, detected_id)) =
+                extract_comic_info_tracker_id(&entry.meta)
+        {
+            provider = detected_provider;
+            query = format!("{detected_id}");
+        }
+        self.link_provider = provider;
+        self.link_unit = unit;
+        self.link_search_edit = TextEdit::new(&query);
+        self.link_dialog_series = Some(series_name);
+        let auto_search = !query.trim().is_empty() && self.tracker_tx.is_some();
+        if let Ok(mut out) = self.out.lock() {
+            out.tracker_search_results.clear();
+            out.tracker_search_covers.clear();
+            out.tracker_search_busy = auto_search;
+            out.tracker_status = None;
+        }
+        if auto_search && let Some(tx) = &self.tracker_tx {
+            let _ = tx.send(TrackerCmd::Search { provider, query });
+        }
+    }
+
+    pub fn bind_series_tracker(&mut self, series_name: &str, media: TrackerMedia, sync_unit: SyncUnit) {
+        let legacy_key = series_name.to_ascii_lowercase();
+        let key = canonical_series_key(series_name);
+        if legacy_key != key {
+            self.tracker_bindings.remove(&legacy_key);
+        }
+        let binding = SeriesTrackerBinding {
+            provider: media.provider,
+            media_id: media.media_id,
+            title_snapshot: media.title.clone(),
+            sync_unit,
+            total_chapters: media.total_chapters,
+            total_volumes: media.total_volumes,
+        };
+        self.tracker_bindings.insert(key, binding);
+        self.link_dialog_series = None;
+        self.request_series_details(media.media_id);
+        self.show_toast(format!(
+            "Linked \"{series_name}\" -> {} ({})",
+            media.title,
+            sync_unit.label()
+        ));
+        self.schedule_save();
+    }
+
+    /// Stale-while-revalidate fetch: hits the network if missing, >= 24h old,
+    /// or cached before `banner_url` existed (checked at most once per session).
+    pub fn request_series_details(&self, media_id: u64) {
+        let now = now_epoch_secs();
+        let (should_fetch, force) = self
+            .out
+            .lock()
+            .ok()
+            .map_or((false, false), |mut out| {
+                if out.tracker_details_in_flight.contains(&media_id) {
+                    return (false, false);
+                }
+                let cached = out.tracker_details.get(&media_id);
+                let missing_banner_unverified = cached
+                    .is_some_and(|d| d.banner_url.is_none())
+                    && !out.anilist_banner_checked.contains(&media_id);
+                let cached_fresh = cached.is_some()
+                    && out
+                        .tracker_details_fetched_at
+                        .get(&media_id)
+                        .is_some_and(|&ts| !is_stale(ts, now));
+                if cached_fresh && !missing_banner_unverified {
+                    (false, false)
+                } else {
+                    if missing_banner_unverified {
+                        out.anilist_banner_checked.insert(media_id);
+                    }
+                    out.tracker_details_in_flight.insert(media_id);
+                    (true, missing_banner_unverified)
+                }
+            });
+        if should_fetch && let Some(tx) = &self.tracker_tx {
+            let _ = tx.send(TrackerCmd::FetchDetails { media_id, force });
+        }
+    }
+
+    /// Force-refresh series details from AniList, bypassing the 24h cache TTL.
+    pub fn force_refresh_series_details(&self, media_id: u64) {
+        let should_fetch = self.out.lock().ok().is_some_and(|mut out| {
+            if out.tracker_details_in_flight.contains(&media_id) {
+                false
+            } else {
+                out.tracker_details_in_flight.insert(media_id);
+                true
+            }
+        });
+        if should_fetch && let Some(tx) = &self.tracker_tx {
+            let _ = tx.send(TrackerCmd::FetchDetails {
+                media_id,
+                force: true,
+            });
+        }
+    }
+
+    /// Fetch (or hydrate from XDG disk cache) a wide AniList `bannerImage` on demand.
+    /// `persist_to_disk` is `true` for user-list / linked series and `false` for Discover-only items.
+    pub fn request_banner(&self, media_id: u64, url: &str, persist_to_disk: bool) {
+        let should_fetch = self.out.lock().ok().is_some_and(|mut out| {
+            if out.anilist_banners.contains_key(&media_id)
+                || out.anilist_banners_in_flight.contains(&media_id)
+            {
+                false
+            } else {
+                out.anilist_banners_in_flight.insert(media_id);
+                true
+            }
+        });
+        if should_fetch && let Some(tx) = &self.tracker_tx {
+            let _ = tx.send(TrackerCmd::FetchBanner {
+                media_id,
+                url: url.to_owned(),
+                persist_to_disk,
+            });
+        }
+    }
+
+    pub fn unlink_series_tracker(&mut self, series_key: &str) {
+        let canon = canonical_series_key(series_key);
+        let removed_canon = self.tracker_bindings.remove(&canon).is_some();
+        let removed_exact = self.tracker_bindings.remove(series_key).is_some();
+        let removed_lower = self
+            .tracker_bindings
+            .remove(&series_key.to_ascii_lowercase())
+            .is_some();
+        if removed_canon || removed_exact || removed_lower {
+            self.show_toast("Tracker binding removed");
+            self.schedule_save();
+        }
+    }
+
+    pub fn flush_tracker_queue(&self) {
+        if !self.tracker_queue.is_empty()
+            && let Some(tx) = &self.tracker_tx
+        {
+            let _ = tx.send(TrackerCmd::FlushQueue(self.tracker_queue.clone()));
+        }
+    }
+
+    /// Enqueue and immediately flush a user-confirmed tracker update.
+    pub fn queue_and_flush_tracker_update(&mut self, update: PendingTrackerUpdate) {
+        enqueue_tracker_update(&mut self.tracker_queue, update);
+        self.schedule_save();
+        self.flush_tracker_queue();
+    }
+
+    /// Show a non-blocking actionable sync toast for `prompt` (12s auto-dismiss, pauses on hover).
+    pub fn show_sync_prompt_toast(&mut self, prompt: PendingSyncPrompt) {
+        const SYNC_PROMPT_DURATION: Duration = Duration::from_secs(12);
+        self.active_sync_prompt = Some(prompt);
+        self.sync_prompt_paused = false;
+        self.sync_prompt_remaining = SYNC_PROMPT_DURATION;
+        self.sync_prompt_until = Some(Instant::now() + SYNC_PROMPT_DURATION);
+    }
+
+    /// Promote a silently queued completion prompt into the active corner toast when the user
+    /// leaves the finished book (closing the reader or switching volumes).
+    pub fn promote_pending_sync_prompt(&mut self) {
+        if let Some(prompt) = self.pending_sync_prompt.take() {
+            self.show_sync_prompt_toast(prompt);
+        }
+    }
+
+    pub fn dismiss_sync_prompt(&mut self) {
+        self.active_sync_prompt = None;
+        self.sync_prompt_until = None;
+        self.sync_prompt_paused = false;
+        self.sync_prompt_remaining = Duration::ZERO;
+    }
+
+    pub fn set_sync_prompt_paused(&mut self, paused: bool) {
+        if self.sync_prompt_paused == paused {
+            return;
+        }
+        self.sync_prompt_paused = paused;
+        if paused {
+            if let Some(until) = self.sync_prompt_until.take() {
+                self.sync_prompt_remaining = until.saturating_duration_since(Instant::now());
+            }
+        } else if self.active_sync_prompt.is_some() {
+            let rem = self.sync_prompt_remaining.max(Duration::from_secs(2));
+            self.sync_prompt_until = Some(Instant::now() + rem);
+        }
+    }
+
+    /// Record a finished volume/chapter for AniList sync without ever blocking the last page.
+    ///
+    /// While reading, the prompt is held quietly in `pending_sync_prompt` and surfaced as a
+    /// non-blocking corner toast when closing the reader or opening another volume.
+    /// When triggered outside the reader (e.g. "Mark as Read"), the toast shows immediately.
+    pub fn on_book_completed(&mut self, path: &Path) {
+        if self.incognito || !self.anilist_connected {
+            return;
+        }
+        if self.prompted_completion_paths.contains(path) {
+            return;
+        }
+        let Some((series_name, series_key, title, meta, series_paths)) =
+            self.out.lock().ok().and_then(|out| {
+                let entry = out.library.get_by_path(path)?;
+                let series = ruka_core::library::entry_series_display_name(entry).into_owned();
+                let key = series.to_ascii_lowercase();
+                let peer_paths: Vec<PathBuf> = out
+                    .library
+                    .series_group_by_name(&series)
+                    .map(|g| {
+                        g.entry_indices
+                            .iter()
+                            .filter_map(|&i| out.library.get(i).map(|e| e.path.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_else(|| vec![path.to_path_buf()]);
+                Some((series, key, entry.title.clone(), entry.meta.clone(), peer_paths))
+            })
+        else {
+            return;
+        };
+        let Some(binding) = self
+            .tracker_bindings
+            .get(&canonical_series_key(&series_name))
+            .or_else(|| self.tracker_bindings.get(&series_key))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(number) = detect_volume_or_chapter_number(&title, &meta, binding.sync_unit) else {
+            return;
+        };
+        let now = now_epoch_secs();
+        let earliest_started = series_paths
+            .iter()
+            .filter_map(|p| self.progress_meta.get(p))
+            .filter_map(|bp| {
+                if bp.started_at_epoch_secs > 0 {
+                    Some(bp.started_at_epoch_secs)
+                } else if bp.last_read_epoch_secs > 0 {
+                    Some(bp.last_read_epoch_secs)
+                } else {
+                    None
+                }
+            })
+            .min()
+            .unwrap_or(now);
+        let (progress, status) = compute_tracker_update(&binding, number, 0);
+        let started_at = FuzzyDate::from_epoch_secs(earliest_started);
+        let completed_at = (status == TrackerMediaStatus::Completed)
+            .then(|| FuzzyDate::from_epoch_secs(now))
+            .flatten();
+
+        self.prompted_completion_paths.insert(path.to_path_buf());
+        let prompt = PendingSyncPrompt {
+            series_name,
+            update: PendingTrackerUpdate {
+                provider: binding.provider,
+                media_id: binding.media_id,
+                sync_unit: binding.sync_unit,
+                progress,
+                status,
+                queued_at_epoch_secs: now,
+                started_at,
+                completed_at,
+            },
+        };
+        if self.reading {
+            self.pending_sync_prompt = Some(prompt);
+        } else {
+            self.show_sync_prompt_toast(prompt);
+        }
     }
 
     /// Return a cached `Rc<SpreadPlan>` in O(1) with zero per-frame allocations on cache hits.
@@ -583,11 +1217,13 @@ impl State {
             }
             (out.current_page, out.active_path.clone())
         };
+        if self.incognito {
+            self.show_toast("Incognito: marks are paused");
+            return;
+        }
         if let Some(path) = active_path {
             self.marks_by_path.entry(path).or_default().insert(mark, page);
-            if !self.incognito {
-                self.schedule_save();
-            }
+            self.schedule_save();
         }
         self.show_toast(format!("Mark '{mark}' set at p.{}", page + 1));
     }
@@ -644,6 +1280,9 @@ impl State {
         if !self.bookmarks.remove(&page) {
             return;
         }
+        if self.incognito {
+            return;
+        }
         let active_path = self.out.lock().ok().and_then(|o| o.active_path.clone());
         if let Some(path) = active_path {
             let mut list: Vec<usize> = self.bookmarks.iter().copied().collect();
@@ -653,22 +1292,41 @@ impl State {
             } else {
                 self.bookmarks_by_path.insert(path, list);
             }
-            if !self.incognito {
-                self.schedule_save();
-            }
+            self.schedule_save();
         }
     }
 
     pub fn clear_bookmarks(&mut self) {
         self.bookmarks.clear();
-        let active_path = self.out.lock().ok().and_then(|o| o.active_path.clone());
-        if let Some(path) = active_path {
-            self.bookmarks_by_path.remove(&path);
-            if !self.incognito {
+        if !self.incognito {
+            let active_path = self.out.lock().ok().and_then(|o| o.active_path.clone());
+            if let Some(path) = active_path {
+                self.bookmarks_by_path.remove(&path);
                 self.schedule_save();
             }
         }
         self.show_toast("Bookmarks cleared");
+    }
+
+    pub fn set_bookmarks_drawer_open(&mut self, open: bool) {
+        let _ = if open {
+            self.bookmarks_drawer.open()
+        } else {
+            self.bookmarks_drawer.close()
+        };
+    }
+
+    pub fn toggle_bookmarks_drawer(&mut self) {
+        let _ = self.bookmarks_drawer.toggle();
+    }
+
+    pub fn retry_page(&mut self, page: usize) {
+        if let Ok(mut out) = self.out.lock() {
+            out.failed_pages.remove(&page);
+        }
+        if let Some(tx) = &self.reader_tx {
+            let _ = tx.send(ReaderCmd::LoadWindow(page));
+        }
     }
 
     pub fn sync_watcher(&mut self) {
@@ -699,17 +1357,14 @@ impl State {
             return;
         };
         let normalized = normalize_series_name(&self.series_edit.text);
-        for path in &paths {
-            if let Some(ref name) = normalized {
-                self.series_overrides_by_path
-                    .insert(path.clone(), name.clone());
-            } else {
-                self.series_overrides_by_path.remove(path);
-            }
-            if let Ok(mut out) = self.out.lock() {
+        if let Ok(mut out) = self.out.lock() {
+            for path in &paths {
                 if let Some(ref name) = normalized {
+                    self.series_overrides_by_path
+                        .insert(path.clone(), name.clone());
                     out.series_overrides.insert(path.clone(), name.clone());
                 } else {
+                    self.series_overrides_by_path.remove(path);
                     out.series_overrides.remove(path);
                 }
                 let effective = normalized.clone().or_else(|| {
@@ -787,6 +1442,8 @@ impl State {
             spread_overrides: self.spread_overrides_by_path.clone(),
             series_overrides: self.series_overrides_by_path.clone(),
             marks: self.marks_by_path.clone(),
+            tracker_bindings: self.tracker_bindings.clone(),
+            tracker_queue: self.tracker_queue.clone(),
         }
     }
 
@@ -911,6 +1568,7 @@ impl State {
 
     pub fn open_cbz(&mut self, path: PathBuf) {
         self.flush_save();
+        self.promote_pending_sync_prompt();
         if self.remember_zoom && (self.zoom_level - 1.0).abs() > 0.01 {
             self.pending_zoom_restore = Some(self.zoom_level.clamp(0.25, 8.0));
             self.pending_fit_apply = false;
@@ -921,8 +1579,19 @@ impl State {
         }
         self.jump_history = None;
         self.slide_dir = 0.0;
+        self.reader_menu = None;
+        self.set_bookmarks_drawer_open(false);
+        self.vim.clear_pending();
         self.last_webtoon_prefetch.store(usize::MAX, Ordering::Relaxed);
         self.webtoon_zoom = 1.0;
+        if !self.incognito {
+            let now = now_epoch_secs();
+            let meta = self.progress_meta.entry(path.clone()).or_default();
+            if meta.started_at_epoch_secs == 0 {
+                meta.started_at_epoch_secs = now;
+            }
+            meta.last_read_epoch_secs = now;
+        }
         self.reading = true;
         self.bookmarks = self
             .bookmarks_by_path
@@ -931,8 +1600,10 @@ impl State {
             .unwrap_or_default();
         if let Ok(mut guard) = self.out.lock() {
             let entry = guard.library.get_by_path(&path);
-            let saved_page = entry.map_or(0, |e| e.last_page);
             let saved_page_count = entry.map_or(0, |e| e.page_count);
+            let saved_page = entry
+                .map_or(0, |e| e.last_page)
+                .min(saved_page_count.saturating_sub(1));
             let title = entry
                 .map(|e| e.title.clone())
                 .unwrap_or_else(|| {
@@ -947,6 +1618,7 @@ impl State {
             guard.current_page = saved_page;
             guard.archive_loaded = false;
             guard.pages.clear();
+            guard.page_bytes.clear();
             guard.probed_dims.clear();
             guard.dims_version = guard.dims_version.wrapping_add(1);
             guard.failed_pages.clear();
@@ -961,11 +1633,14 @@ impl State {
 
     pub fn close_reader(&mut self) {
         self.reading = false;
-        self.bookmarks_drawer_open = false;
+        self.set_bookmarks_drawer_open(false);
         self.reader_menu = None;
         self.pending_webtoon_scroll_page.set(None);
         self.vim.clear_pending();
-        self.flush_save();
+        if self.save_dirty.get() {
+            self.flush_save();
+        }
+        self.promote_pending_sync_prompt();
     }
 
     pub fn scan_folder(&mut self, path: PathBuf) {
@@ -1032,19 +1707,32 @@ impl State {
                 None
             }
         };
+        let mut completed_path: Option<PathBuf> = None;
         if let Some((path, target, prev)) = active {
             self.jump_history = Some(prev);
+            self.slide_dir = 0.0;
             if !self.remember_zoom {
                 self.zoom_pan = ZoomPan::new();
                 self.pending_fit_apply = self.fit != FitMode::FitPage;
             }
             if !self.incognito {
+                let page_count = self.out.lock().map_or(0, |o| o.page_count);
+                if page_count > 0 && target + 1 >= page_count {
+                    completed_path = Some(path.clone());
+                }
+                let now = now_epoch_secs();
                 let entry = self.progress_meta.entry(path).or_default();
+                if entry.started_at_epoch_secs == 0 {
+                    entry.started_at_epoch_secs = now;
+                }
                 entry.last_page = target;
-                entry.last_read_epoch_secs = now_epoch_secs();
+                entry.last_read_epoch_secs = now;
                 self.progress_version = self.progress_version.wrapping_add(1);
                 self.schedule_save();
             }
+        }
+        if let Some(p) = completed_path {
+            self.on_book_completed(&p);
         }
     }
 
@@ -1074,8 +1762,11 @@ impl State {
         self.schedule_save();
     }
 
-    /// Move forward (`forward = true`) or backward (`forward = false`), respecting smart spreads.
-    pub fn turn_page(&mut self, forward: bool) {
+    /// Move forward (`forward = true`) or backward (`forward = false`) by `steps` spreads in one shot.
+    pub fn turn_pages(&mut self, forward: bool, steps: usize) {
+        if steps == 0 {
+            return;
+        }
         let narrow = self.viewport_narrow.load(Ordering::Relaxed);
         let active = {
             let Ok(mut out) = self.out.lock() else { return };
@@ -1083,7 +1774,14 @@ impl State {
                 return;
             }
             let plan = self.build_spread_plan(&out, narrow);
-            let next = plan.step_from(out.current_page, forward);
+            let mut next = out.current_page;
+            for _ in 0..steps {
+                let stepped = plan.step_from(next, forward);
+                if stepped == next {
+                    break;
+                }
+                next = stepped;
+            }
             if next == out.current_page {
                 return;
             }
@@ -1103,6 +1801,7 @@ impl State {
                 None
             }
         };
+        let mut completed_path: Option<PathBuf> = None;
         if let Some((path, next)) = active {
             if !self.remember_zoom {
                 self.zoom_pan = ZoomPan::new();
@@ -1120,13 +1819,34 @@ impl State {
                 self.slide_dir = 0.0;
             }
             if !self.incognito {
+                let (page_count, is_at_end) = self.out.lock().map_or((0, false), |o| {
+                    let plan = self.build_spread_plan(&o, narrow);
+                    let (a, b) = plan.pair_for(next);
+                    let end_page = next.max(a.unwrap_or(0)).max(b.unwrap_or(0));
+                    (o.page_count, o.page_count > 0 && end_page + 1 >= o.page_count)
+                });
+                if page_count > 0 && is_at_end {
+                    completed_path = Some(path.clone());
+                }
+                let now = now_epoch_secs();
                 let entry = self.progress_meta.entry(path).or_default();
+                if entry.started_at_epoch_secs == 0 {
+                    entry.started_at_epoch_secs = now;
+                }
                 entry.last_page = next;
-                entry.last_read_epoch_secs = now_epoch_secs();
+                entry.last_read_epoch_secs = now;
                 self.progress_version = self.progress_version.wrapping_add(1);
                 self.schedule_save();
             }
         }
+        if let Some(p) = completed_path {
+            self.on_book_completed(&p);
+        }
+    }
+
+    /// Move forward (`forward = true`) or backward (`forward = false`), respecting smart spreads.
+    pub fn turn_page(&mut self, forward: bool) {
+        self.turn_pages(forward, 1);
     }
 
     pub fn toggle_bookmark(&mut self) {
@@ -1140,6 +1860,9 @@ impl State {
         if !self.bookmarks.remove(&p) {
             self.bookmarks.insert(p);
         }
+        if self.incognito {
+            return;
+        }
         if let Some(path) = active_path {
             let mut list: Vec<usize> = self.bookmarks.iter().copied().collect();
             list.sort_unstable();
@@ -1148,9 +1871,7 @@ impl State {
             } else {
                 self.bookmarks_by_path.insert(path, list);
             }
-            if !self.incognito {
-                self.schedule_save();
-            }
+            self.schedule_save();
         }
     }
 
@@ -1168,19 +1889,41 @@ impl State {
             out.library.set_progress(path, page);
             page
         };
+        let now = now_epoch_secs();
         let meta = self.progress_meta.entry(path.to_path_buf()).or_default();
-        meta.last_page = target_page;
-        if read {
-            meta.last_read_epoch_secs = now_epoch_secs();
+        if read && meta.started_at_epoch_secs == 0 {
+            meta.started_at_epoch_secs = now;
         }
+        meta.last_page = target_page;
+        meta.last_read_epoch_secs = if read { now } else { 0 };
         self.progress_version = self.progress_version.wrapping_add(1);
         self.schedule_save();
+        if read {
+            self.on_book_completed(path);
+        }
     }
 
     pub fn remove_from_library(&mut self, path: &Path) {
-        if let Ok(mut out) = self.out.lock() {
+        let series_empty = if let Ok(mut out) = self.out.lock() {
             out.library.remove_by_path(path);
             out.covers.remove(path);
+            out.cover_lru.retain(|p| p != path);
+            out.series_overrides.remove(path);
+            out.missing_paths.remove(path);
+            self.selected_series
+                .as_deref()
+                .is_some_and(|name| out.library.series_group_by_name(name).is_none())
+        } else {
+            false
+        };
+        if series_empty {
+            self.selected_series = None;
+        }
+        if self.details_path.as_deref() == Some(path) {
+            self.details_path = None;
+        }
+        if self.properties_path.as_deref() == Some(path) {
+            self.properties_path = None;
         }
         self.selected_paths.remove(path);
         self.progress_meta.remove(path);
@@ -1188,10 +1931,6 @@ impl State {
         self.bookmarks_by_path.remove(path);
         self.spread_overrides_by_path.remove(path);
         self.series_overrides_by_path.remove(path);
-        if let Ok(mut out) = self.out.lock() {
-            out.series_overrides.remove(path);
-            out.missing_paths.remove(path);
-        }
         self.marks_by_path.remove(path);
         self.schedule_save();
     }
@@ -1202,5 +1941,137 @@ impl State {
             self.mark_read(&p, read);
         }
         self.selected_paths.clear();
+    }
+
+    /// Scoped on-demand AniList fetch: requests ONLY the active `kind` (`Manga` or `Anime`)
+    /// and active `status` filter slice (plus stats only when missing/force-refreshed).
+    pub fn request_anilist_hub(&mut self) {
+        self.request_anilist_hub_force(false);
+    }
+
+    pub fn request_anilist_hub_force(&mut self, force: bool) {
+        let user_id = self
+            .out
+            .lock()
+            .ok()
+            .and_then(|o| o.anilist_viewer.as_ref().map(|v| v.id));
+        let Some(user_id) = user_id else {
+            self.request_anilist_viewer();
+            return;
+        };
+        let kind = self.anilist_media_kind;
+        let status = self.anilist_status_filter;
+        let key = (kind, status);
+        if !force
+            && (self.anilist_hub_requested_keys.contains(&key)
+                || (status.is_some() && self.anilist_hub_requested_keys.contains(&(kind, None))))
+        {
+            return;
+        }
+        let need_stats = force
+            || self
+                .out
+                .lock()
+                .ok()
+                .is_some_and(|o| o.anilist_stats.is_none());
+        self.anilist_hub_requested_keys.insert(key);
+        if let Ok(mut out) = self.out.lock() {
+            out.anilist_hub_loading = true;
+            out.anilist_hub_error = None;
+        }
+        if let Some(tx) = &self.tracker_tx {
+            let _ = tx.send(TrackerCmd::FetchList {
+                user_id,
+                kind,
+                status,
+                fetch_stats: need_stats,
+            });
+        }
+    }
+
+    pub fn request_anilist_browse(&mut self) {
+        let kind = self.anilist_media_kind;
+        let query = self.anilist_search_edit.text.trim().to_owned();
+        self.anilist_browse_requested_kinds.insert(kind);
+        if let Ok(mut out) = self.out.lock() {
+            out.anilist_browse_loading = true;
+            out.anilist_hub_error = None;
+        }
+        if let Some(tx) = &self.tracker_tx {
+            let _ = tx.send(TrackerCmd::BrowseSearch { kind, query });
+        }
+    }
+
+    /// Prioritized fetch for a single clicked AniList card's cover and optional banner
+    /// so it jumps ahead of any background list thumbnail downloads.
+    pub fn prioritize_anilist_card_media(
+        &self,
+        media_id: u64,
+        cover_url: Option<&str>,
+        banner_url: Option<&str>,
+        persist_to_disk: bool,
+    ) {
+        if let Some(tx) = &self.tracker_tx {
+            if let Some(url) = cover_url {
+                let _ = tx.send(TrackerCmd::FetchPriorityCover {
+                    media_id,
+                    url: url.to_owned(),
+                    persist_to_disk,
+                });
+            }
+            if let Some(url) = banner_url {
+                self.request_banner(media_id, url, persist_to_disk);
+            }
+        }
+    }
+
+    pub fn save_anilist_entry(
+        &mut self,
+        mut item: ruka_core::tracker::AniListListItem,
+        status: ruka_core::tracker::AniListListStatus,
+        progress: u32,
+        progress_volumes: u32,
+        score: f32,
+    ) {
+        let clamped_score = score.clamp(0.0, 10.0);
+        item.list_status = Some(status);
+        item.progress = progress;
+        item.progress_volumes = progress_volumes;
+        item.score = clamped_score;
+        if self
+            .anilist_selected_item
+            .as_ref()
+            .is_some_and(|cur| cur.media_id == item.media_id)
+        {
+            self.anilist_selected_item = Some(item.clone());
+        }
+        if let Some(tx) = &self.tracker_tx {
+            let _ = tx.send(TrackerCmd::SaveListEntry {
+                item: Box::new(item),
+                status,
+                progress,
+                progress_volumes,
+                score: clamped_score,
+            });
+        }
+    }
+
+    pub fn delete_anilist_entry(&mut self, entry_id: u64, media_id: u64, kind: ruka_core::tracker::AniListMediaKind) {
+        if let Some(cur) = self.anilist_selected_item.as_mut()
+            && cur.media_id == media_id
+        {
+            cur.entry_id = None;
+            cur.list_status = None;
+            cur.progress = 0;
+            cur.progress_volumes = 0;
+            cur.score = 0.0;
+        }
+        if let Some(tx) = &self.tracker_tx {
+            let _ = tx.send(TrackerCmd::DeleteListEntry {
+                entry_id,
+                media_id,
+                kind,
+            });
+        }
     }
 }

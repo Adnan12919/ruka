@@ -2,7 +2,11 @@
 //! `$XDG_CONFIG_HOME/ruka/themes.toml` loader built on native `rune-toml`.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+
+/// Maximum size allowed when reading `themes.toml` (1 MiB).
+const MAX_THEMES_TOML_BYTES: u64 = 1024 * 1024;
 
 use rune_toml::Value;
 use serde::{Deserialize, Serialize};
@@ -316,10 +320,7 @@ pub fn ensure_starter_themes_file(path: &Path) {
     if path.exists() {
         return;
     }
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::write(path, STARTER_THEMES_TOML);
+    let _ = rune_core::fs::write_atomic(path, STARTER_THEMES_TOML.as_bytes());
 }
 
 /// Parse `#RRGGBB` or `#RRGGBBAA` into `[r, g, b, a]`.
@@ -327,6 +328,11 @@ pub fn parse_hex_rgba(raw: &str) -> Result<[u8; 4], ThemeError> {
     let hex = raw.trim().strip_prefix('#').ok_or_else(|| {
         ThemeError::Validation(format!("color '{raw}' must start with '#'"))
     })?;
+    if !hex.is_ascii() {
+        return Err(ThemeError::Validation(format!(
+            "color '{raw}' must contain only ASCII hex digits"
+        )));
+    }
     let parse_byte = |slice: &str| {
         u8::from_str_radix(slice, 16)
             .map_err(|_| ThemeError::Validation(format!("invalid hex color '{raw}'")))
@@ -378,8 +384,9 @@ pub fn parse_themes_toml(input: &str) -> Result<Vec<CustomTheme>, ThemeError> {
             .to_owned();
 
         let dark = match item.get("mode").and_then(Value::as_str) {
-            Some("light") => false,
-            Some("dark") | None => true,
+            Some(m) if m.eq_ignore_ascii_case("light") => false,
+            Some(m) if m.eq_ignore_ascii_case("dark") => true,
+            None => true,
             Some(other) => {
                 return Err(ThemeError::Validation(format!(
                     "theme '{name}' has invalid mode '{other}' (expected 'dark' or 'light')"
@@ -433,11 +440,22 @@ pub fn parse_themes_toml(input: &str) -> Result<Vec<CustomTheme>, ThemeError> {
 
 /// Read and parse custom themes from `path`. Missing files yield an empty list without error.
 pub fn load_custom_themes(path: &Path) -> Result<Vec<CustomTheme>, ThemeError> {
-    let text = match fs::read_to_string(path) {
-        Ok(s) => s,
+    let file = match fs::File::open(path) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(ThemeError::Parse(e.to_string())),
     };
+    let mut bytes = Vec::new();
+    let mut limited = file.take(MAX_THEMES_TOML_BYTES + 1);
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|e| ThemeError::Parse(e.to_string()))?;
+    if bytes.len() as u64 > MAX_THEMES_TOML_BYTES {
+        return Err(ThemeError::Validation(
+            "themes.toml exceeds 1 MiB limit".into(),
+        ));
+    }
+    let text = String::from_utf8(bytes).map_err(|e| ThemeError::Parse(e.to_string()))?;
     parse_themes_toml(&text)
 }
 
@@ -455,6 +473,7 @@ mod tests {
         assert!(parse_hex_rgba("1a1b26").is_err());
         assert!(parse_hex_rgba("#fff").is_err());
         assert!(parse_hex_rgba("#zzzzzz").is_err());
+        assert!(parse_hex_rgba("#😀ab").is_err());
     }
 
     #[test]

@@ -2,8 +2,8 @@
 
 use std::sync::OnceLock;
 
-/// Minimum decoded-page memory budget (512 MiB).
-pub const MIN_CACHE_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+/// Minimum decoded-page memory budget (128 MiB — safe on low-RAM mobile/tablet devices).
+pub const MIN_CACHE_BUDGET_BYTES: u64 = 128 * 1024 * 1024;
 /// Default fallback decoded-page memory budget (1.0 GiB).
 pub const DEFAULT_CACHE_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
 /// Maximum decoded-page memory budget (3.0 GiB).
@@ -21,7 +21,7 @@ pub fn parse_meminfo_total_bytes(meminfo: &str) -> Option<u64> {
     None
 }
 
-/// Compute an adaptive decoded-page cache budget (25% of host RAM, clamped 512 MiB–3.0 GiB).
+/// Compute an adaptive decoded-page cache budget (25% of host RAM, clamped 128 MiB–3.0 GiB).
 pub fn budget_from_host_ram(host_ram_bytes: Option<u64>) -> u64 {
     let Some(total) = host_ram_bytes else {
         return DEFAULT_CACHE_BUDGET_BYTES;

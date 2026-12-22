@@ -9,61 +9,30 @@ use ruka_core::persistence::now_epoch_secs;
 use ruka_core::reader::{FitMode, ReadingDirection};
 use ruka_ui::icons;
 use ruka_ui::image_pipeline::page_el;
-use ruka_ui::primitives::{apply_frost, apply_surface_material, ruka_scrollbar_style};
+use ruka_ui::primitives::{StackKey, apply_frost, ruka_scrollbar_style};
 use ruka_ui::theme::backdrop_color;
 use rune::{
     Anim, Cursor, Curve, Easing, El, GrowthSpec, Image, MagnifyEvent, ScrollSpec, SurfaceFit,
     Transition, Tx, col, el, icon, row, text,
 };
 use rune_kit::zoom_pan::ZoomPanView;
-use rune_kit::{Canvas, MenuItem, ScrollBar, Slider, Spinner, context_menu};
+use rune_kit::{Button, Callout, Canvas, MenuItem, ScrollBar, Slider, Spinner, context_menu};
 
 use crate::state::{ReaderCmd, State, WorkerOut};
 
-/// Fixed-capacity stack buffer implementing `fmt::Write` for zero-allocation inline
-/// `El::virtual_rows_key_with` row keys (`page-{i}`).
-struct StackKey<const N: usize> {
-    buf: [u8; N],
-    len: usize,
-}
-
-impl<const N: usize> StackKey<N> {
-    const fn new() -> Self {
-        Self {
-            buf: [0; N],
-            len: 0,
-        }
-    }
-
-    fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
-    }
-}
-
-impl<const N: usize> std::fmt::Write for StackKey<N> {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        let bytes = s.as_bytes();
-        let avail = N.saturating_sub(self.len);
-        let take = bytes.len().min(avail);
-        self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
-        self.len += take;
-        if take == bytes.len() {
-            Ok(())
-        } else {
-            Err(std::fmt::Error)
-        }
-    }
-}
-
 /// Natural pixel dimensions for a single page or side-by-side spread.
 pub fn reader_content_size(left: Option<&Image>, right: Option<&Image>) -> [f32; 2] {
-    let dim = |img: Option<&Image>| -> [f32; 2] {
+    let dim = |img: Option<&Image>| -> Option<[f32; 2]> {
         img.and_then(Image::size)
-            .map_or([800.0, 1200.0], |[w, h]| [w.max(1) as f32, h.max(1) as f32])
+            .map(|[w, h]| [w.max(1) as f32, h.max(1) as f32])
     };
-    let [lw, lh] = dim(left);
-    if let Some(r) = right {
-        let [rw, rh] = dim(Some(r));
+    reader_content_size_with_dims(dim(left), dim(right))
+}
+
+/// Natural pixel dimensions using resolved image or header-probed dimensions.
+pub fn reader_content_size_with_dims(left: Option<[f32; 2]>, right: Option<[f32; 2]>) -> [f32; 2] {
+    let [lw, lh] = left.unwrap_or([800.0, 1200.0]);
+    if let Some([rw, rh]) = right {
         let h = lh.max(rh);
         let lw_s = lw * (h / lh);
         let rw_s = rw * (h / rh);
@@ -113,7 +82,15 @@ pub fn reader_view(
             .h_full()
             .fill(bg)
             .center()
-            .child(text(err).font(k.ty.body).color(k.c.danger.fg));
+            .px(24.0)
+            .child(
+                el().max_w(460.0).child(
+                    Callout::danger()
+                        .title("Could not open archive")
+                        .description(err)
+                        .build(k),
+                ),
+            );
     }
     if out.page_count == 0 {
         if out.active_path.is_some() && !out.archive_loaded {
@@ -228,7 +205,7 @@ pub fn reader_view(
                     return false;
                 }
                 let top = range.start;
-                let (updated, missing_visible) = {
+                let (updated, missing_visible, completed_path) = {
                     let Ok(mut out) = st.out.lock() else {
                         return false;
                     };
@@ -240,40 +217,55 @@ pub fn reader_view(
                     let missing = (target..win_end).any(|idx| {
                         !out.pages.contains_key(&idx) && !out.failed_pages.contains(&idx)
                     });
+                    let reached_end = range.end >= out.page_count;
+                    let completed = if reached_end && !st.incognito {
+                        out.active_path.clone()
+                    } else {
+                        None
+                    };
+                    let saved_page = if reached_end { out.page_count - 1 } else { target };
                     let changed = if target != out.current_page {
                         out.current_page = target;
                         let path = out.active_path.clone();
                         if let Some(ref p) = path
                             && !st.incognito
                         {
-                            out.library.set_progress(p, target);
+                            out.library.set_progress(p, saved_page);
                         }
-                        Some((path, target))
+                        Some((path, saved_page))
                     } else {
                         None
                     };
-                    (changed, missing)
+                    (changed, missing, completed)
                 };
                 if missing_visible
-                    && st.last_webtoon_prefetch.swap(top, Ordering::Relaxed) != top
+                    && (st.last_webtoon_prefetch.swap(top, Ordering::Relaxed) != top
+                        || !st.out.lock().is_ok_and(|o| o.pages.contains_key(&top)))
                     && let Some(tx) = &st.reader_tx
                 {
                     let _ = tx.send(ReaderCmd::LoadWindow(top));
                 }
+                let mut changed = false;
                 if let Some((path, target)) = updated {
                     if !st.incognito
                         && let Some(p) = path
                     {
+                        let now = now_epoch_secs();
                         let entry = st.progress_meta.entry(p).or_default();
+                        if entry.started_at_epoch_secs == 0 {
+                            entry.started_at_epoch_secs = now;
+                        }
                         entry.last_page = target;
-                        entry.last_read_epoch_secs = now_epoch_secs();
+                        entry.last_read_epoch_secs = now;
                         st.progress_version = st.progress_version.wrapping_add(1);
                         st.schedule_save();
                     }
-                    true
-                } else {
-                    false
+                    changed = true;
                 }
+                if let Some(p) = completed_path {
+                    st.on_book_completed(&p);
+                }
+                changed
             });
         let rows_col = if zoom > 1.01 {
             rows_col.w(zoomed_w + 2.0 * s.webtoon_padding)
@@ -290,7 +282,7 @@ pub fn reader_view(
         } else {
             scroller = scroller.scroll(ScrollSpec::default());
         }
-        scroller
+        let scroller = scroller
             .child(rows_col)
             .scroll_bar_styled(ruka_scrollbar_style(k))
             .on_magnify(|st: &mut State, ev: MagnifyEvent, tx: &mut Tx| {
@@ -304,7 +296,12 @@ pub fn reader_view(
                     }
                 }
                 true
-            })
+            });
+        if zoom > 1.01 {
+            scroller.cursor(Cursor::Grab)
+        } else {
+            scroller
+        }
     } else {
         let narrow = s.viewport_narrow.load(Ordering::Relaxed);
         let plan = s.build_spread_plan(out, narrow);
@@ -312,25 +309,52 @@ pub fn reader_view(
         let left_img = left_idx.and_then(|idx| out.pages.get(&idx));
         let right_img = right_idx.and_then(|idx| out.pages.get(&idx));
         if left_img.is_none() && right_img.is_none() {
-            col()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .center()
-                .gap(8.0)
-                .child(Spinner::new().size(28.0).essential(true).build(k))
-                .child(
-                    text("Loading page…")
-                        .font(k.ty.caption())
-                        .color(k.c.text_muted),
-                )
+            let failed_page = left_idx
+                .filter(|i| out.failed_pages.contains(i))
+                .or_else(|| right_idx.filter(|i| out.failed_pages.contains(i)));
+            if let Some(page) = failed_page {
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .center()
+                    .px(24.0)
+                    .child(
+                        el().max_w(420.0).child(
+                            Callout::danger()
+                                .title(format!("Failed to load page {}", page + 1))
+                                .description("The archive entry could not be decoded or read.")
+                                .action(
+                                    Button::new("Retry")
+                                        .icon(&icons::REFRESH)
+                                        .on_press(move |st: &mut State| st.retry_page(page))
+                                        .build(k),
+                                )
+                                .build(k),
+                        ),
+                    )
+            } else {
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .center()
+                    .gap(8.0)
+                    .cursor(Cursor::Progress)
+                    .child(Spinner::new().size(28.0).essential(true).build(k))
+                    .child(
+                        text("Loading page…")
+                            .font(k.ty.caption())
+                            .color(k.c.text_muted),
+                    )
+            }
         } else {
-            // Key the spread container by `(left_idx, right_idx)` so turning pages mounts the
-            // new spread immediately at its exact final scale & dimensions (zero zoom/stretch
-            // spring interpolation between old and new page aspect ratios), and drives the page-turn
-            // slide natively on Rune's shared render clock with zero `poll()` busy loops.
+            // Key the spread container by `(left_idx, right_idx)` using a zero-alloc stack buffer
+            // so turning pages mounts the new spread immediately at its exact final scale.
+            let mut spread_key = StackKey::<48>::new();
+            let _ = write!(&mut spread_key, "reader-spread-{left_idx:?}-{right_idx:?}");
             let mut r = row()
-                .key(format!("reader-spread-{left_idx:?}-{right_idx:?}"))
+                .key(spread_key.as_str())
                 .w_full()
                 .h_full()
                 .gap(4.0);
@@ -360,24 +384,41 @@ pub fn reader_view(
                         .child(page_el(img, FitMode::FitPage).key("reader-page-right")),
                 );
             }
-            let content_size = reader_content_size(left_img, right_img);
-            Canvas::new(|st: &mut State| &mut st.zoom_pan, content_size, r)
+            let dim_of = |idx: Option<usize>, img: Option<&Image>| -> Option<[f32; 2]> {
+                img.and_then(Image::size)
+                    .or_else(|| idx.and_then(|i| out.probed_dims.get(&i).map(|&(w, h)| [w, h])))
+                    .map(|[w, h]| [w.max(1) as f32, h.max(1) as f32])
+            };
+            let content_size =
+                reader_content_size_with_dims(dim_of(left_idx, left_img), dim_of(right_idx, right_img));
+            let canvas = Canvas::new(|st: &mut State| &mut st.zoom_pan, content_size, r)
                 .key("reader-zoom-canvas")
                 .grows(true)
                 .padding(0.0)
                 .min_scale(0.25)
                 .max_scale(8.0)
                 .label("Reader Canvas")
-                .build(&s.zoom_pan, pane_size)
+                .build(&s.zoom_pan, pane_size);
+            if !s.zoom_pan.fitted() {
+                canvas.cursor(Cursor::Grab)
+            } else {
+                canvas
+            }
         }
     };
 
     let trigger = canvas.on_secondary_press(|st: &mut State, p, _| st.reader_menu = Some(p));
 
     let menu_trigger = if s.reader_menu.is_some() {
+        let is_bookmarked = s.bookmarks.contains(&out.current_page);
         let mut menu = context_menu("reader-menu", trigger, s.reader_menu).item(
             MenuItem::new("Bookmark Page")
-                .icon(&icons::BOOKMARK)
+                .icon(if is_bookmarked {
+                    &icons::BOOKMARK_FILLED
+                } else {
+                    &icons::BOOKMARK
+                })
+                .checked(is_bookmarked)
                 .shortcut(shortcut_hint(Action::ToggleBookmark, s.input_mode))
                 .on_select(|st: &mut State| {
                     st.reader_menu = None;
@@ -412,21 +453,23 @@ pub fn reader_view(
                 .shortcut(shortcut_hint(Action::ToggleBookmarksDrawer, s.input_mode))
                 .on_select(|st: &mut State| {
                     st.reader_menu = None;
-                    st.bookmarks_drawer_open = true;
+                    st.set_bookmarks_drawer_open(true);
                 }),
         )
+        .separator()
         .item(
-            MenuItem::new(if s.incognito {
-                "Disable Incognito Mode"
-            } else {
-                "Enable Incognito Mode"
-            })
-            .icon(&icons::EYE_OFF)
-            .shortcut(shortcut_hint(Action::ToggleIncognito, s.input_mode))
-            .on_select(|st: &mut State| {
-                st.reader_menu = None;
-                st.toggle_incognito();
-            }),
+            MenuItem::new("Incognito Mode")
+                .icon(if s.incognito {
+                    &icons::EYE_OFF
+                } else {
+                    &icons::EYE
+                })
+                .checked(s.incognito)
+                .shortcut(shortcut_hint(Action::ToggleIncognito, s.input_mode))
+                .on_select(|st: &mut State| {
+                    st.reader_menu = None;
+                    st.toggle_incognito();
+                }),
         )
         .item(
             MenuItem::new("Reader Info")
@@ -437,9 +480,15 @@ pub fn reader_view(
                     st.show_reader_info();
                 }),
         )
+        .separator()
         .item(
             MenuItem::new("Double-Page Spread")
-                .icon(&icons::SPREAD)
+                .icon(if s.double_spread {
+                    &icons::SPREAD
+                } else {
+                    &icons::SINGLE_PAGE
+                })
+                .checked(s.double_spread)
                 .shortcut(shortcut_hint(Action::ToggleDoubleSpread, s.input_mode))
                 .on_select(|st: &mut State| {
                     st.reader_menu = None;
@@ -458,6 +507,7 @@ pub fn reader_view(
                     .label(),
             )
             .icon(&icons::SPREAD)
+            .shortcut(shortcut_hint(Action::CycleSpreadOverride, s.input_mode))
             .on_select(|st: &mut State| {
                 st.reader_menu = None;
                 st.cycle_spread_override();
@@ -476,6 +526,19 @@ pub fn reader_view(
                 }),
         )
         .item(
+            MenuItem::new(format!("Mode: {}", s.direction.label()))
+                .icon(match s.direction {
+                    ReadingDirection::RightToLeft => &icons::DIR_RTL,
+                    ReadingDirection::LeftToRight => &icons::DIR_LTR,
+                    ReadingDirection::VerticalScroll => &icons::VERTICAL_SCROLL,
+                })
+                .on_select(|st: &mut State| {
+                    st.reader_menu = None;
+                    st.set_direction(st.direction.next());
+                }),
+        )
+        .separator()
+        .item(
             MenuItem::new("Previous Volume")
                 .icon(&icons::CHEVRON_LEFT)
                 .shortcut(shortcut_hint(Action::PrevVolume, s.input_mode))
@@ -491,18 +554,6 @@ pub fn reader_view(
                 .on_select(|st: &mut State| {
                     st.reader_menu = None;
                     st.step_volume(true);
-                }),
-        )
-        .item(
-            MenuItem::new(format!("Mode: {}", s.direction.next().label()))
-                .icon(match s.direction.next() {
-                    ReadingDirection::RightToLeft => &icons::DIR_RTL,
-                    ReadingDirection::LeftToRight => &icons::DIR_LTR,
-                    ReadingDirection::VerticalScroll => &icons::VERTICAL_SCROLL,
-                })
-                .on_select(|st: &mut State| {
-                    st.reader_menu = None;
-                    st.set_direction(st.direction.next());
                 }),
         )
         .on_close(|st: &mut State| st.reader_menu = None)
@@ -525,26 +576,38 @@ pub fn reader_view(
         let zone_w = (pane_size[0] * 0.22).clamp(56.0, 220.0);
         let left_zone = k.apply_interaction_motion(
             el().key("reader-turn-left")
+                .hover_group()
                 .w(zone_w)
                 .h_full()
                 .center_y()
                 .pl(16.0)
                 .cursor(Cursor::Pointer)
-                .hover_fill(k.c.surface_float.alpha(0.20))
+                .hover_fill(k.c.surface_float.alpha(0.18))
                 .on_press(move |st: &mut State| st.turn_page(rtl))
-                .child(icon(&icons::CHEVRON_LEFT, 20.0).color(k.c.icon_faint)),
+                .child(
+                    icon(&icons::CHEVRON_LEFT, 22.0)
+                        .color(k.c.icon_base)
+                        .group_opacity(0.0, 0.85)
+                        .token_motion(k.motion.overlay),
+                ),
         );
         let right_zone = k.apply_interaction_motion(
             el().key("reader-turn-right")
+                .hover_group()
                 .w(zone_w)
                 .h_full()
                 .center_y()
                 .justify_end()
                 .pr(16.0)
                 .cursor(Cursor::Pointer)
-                .hover_fill(k.c.surface_float.alpha(0.20))
+                .hover_fill(k.c.surface_float.alpha(0.18))
                 .on_press(move |st: &mut State| st.turn_page(!rtl))
-                .child(icon(&icons::CHEVRON_RIGHT, 20.0).color(k.c.icon_faint)),
+                .child(
+                    icon(&icons::CHEVRON_RIGHT, 22.0)
+                        .color(k.c.icon_base)
+                        .group_opacity(0.0, 0.85)
+                        .token_motion(k.motion.overlay),
+                ),
         );
         layered = layered
             .child(
@@ -599,10 +662,47 @@ pub fn reader_view(
                 format!("{total_pages}"),
             )
         };
+        let is_bookmarked = s.bookmarks.contains(&out.current_page);
+        let bm_toggle = ruka_ui::primitives::ghost_icon_button(if is_bookmarked {
+            &icons::BOOKMARK_FILLED
+        } else {
+            &icons::BOOKMARK
+        })
+        .help(if is_bookmarked {
+            "Remove Bookmark"
+        } else {
+            "Bookmark Page"
+        })
+        .pressed(is_bookmarked)
+        .on_press(|st: &mut State| st.toggle_bookmark())
+        .build(k);
+
+        let mut tick_overlay = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).inert();
+        if !s.bookmarks.is_empty() && total_pages > 1 {
+            let max_idx = (total_pages - 1) as f32;
+            for &bm in s.bookmarks.iter().take(24) {
+                let frac = (bm as f32 / max_idx).clamp(0.0, 1.0);
+                let pos = if rtl { 1.0 - frac } else { frac };
+                let tick_row = row()
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .w_full()
+                    .h_full()
+                    .child(el().grow(pos))
+                    .child(el().w(2.0).h(6.0).radius(1.0).fill(k.c.text_accent.alpha(0.85)))
+                    .child(el().grow((1.0 - pos).max(0.0)));
+                tick_overlay = tick_overlay.child(tick_row);
+            }
+        }
+        let slider_with_ticks = col()
+            .w_full()
+            .gap(2.0)
+            .child(slider)
+            .child(el().w_full().h(6.0).child(tick_overlay));
+
         let pill = row()
             .key("reader-scrubber-pill")
             .w_full()
-            .max_w(460.0)
+            .max_w(480.0)
             .px(14.0)
             .py(8.0)
             .gap(12.0)
@@ -616,28 +716,35 @@ pub fn reader_view(
                     .font(k.ty.small_medium)
                     .color(if rtl { k.c.text_muted } else { k.c.text_base }),
             )
-            .child(el().grow(1.0).min_w(0.0).child(slider))
+            .child(el().grow(1.0).min_w(0.0).child(slider_with_ticks))
             .child(
                 text(trail_label)
                     .font(k.ty.small_medium)
                     .color(if rtl { k.c.text_base } else { k.c.text_muted }),
-            );
-        // Sleek frosted auto-hiding page scrubber: hidden at rest so the page stays unobstructed,
-        // smoothly fading in when hovering near the bottom edge with full theme + blur matching.
-        let pill = k.elevate(
-            apply_surface_material(apply_frost(pill, k), k, rune::SystemMaterial::Popover),
-            &k.elevation.overlay,
-        );
+            )
+            .child(bm_toggle);
+        // Sleek frosted auto-hiding page scrubber using in-window GPU `BackdropBlur` only
+        // (no redundant compositor `SystemMaterial` slot on an in-window pill).
+        // Mark the pill `.inert()` while hidden at rest so accidental clicks/focus near the
+        // bottom edge pass straight through instead of scrubbing pages.
+        let pill = k.elevate(apply_frost(pill, k), &k.elevation.overlay);
+        let pill = pill.group_opacity(0.0, 1.0).token_motion(k.motion.overlay);
+        let pill = if s.scrubber_hovered {
+            pill
+        } else {
+            pill.inert()
+        };
         let scrubber = row()
             .w_full()
             .px(18.0)
             .pb(14.0)
             .center()
-            .child(pill.group_opacity(0.0, 1.0).token_motion(k.motion.overlay));
+            .child(pill);
         layered = layered.child(
             col()
                 .key("reader-scrubber-zone")
                 .hover_group()
+                .on_hover_change(|st: &mut State, hovered, _tx| st.scrubber_hovered = hovered)
                 .w_full()
                 .h(68.0)
                 .justify_end()

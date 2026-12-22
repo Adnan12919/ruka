@@ -7,10 +7,19 @@ license.workspace = true
 [dependencies]
 rune-core.workspace = true
 rune-toml.workspace = true
+rune-http.workspace = true
+rune-shell.workspace = true
+rune-sha.workspace = true
+rune-rand.workspace = true
+rune-base64.workspace = true
+rune-url.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 zip.workspace = true
+# TEMPORARY: see CUSTOM_IMPLEMENTATIONS.md.
+rustls.workspace = true
+webpki-roots.workspace = true
 
 [lints]
 workspace = true

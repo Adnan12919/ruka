@@ -56,6 +56,7 @@ impl<R: Read + Seek> CbzArchive<R> {
         let mut zip = ZipArchive::new(reader)?;
         let mut pages = Vec::with_capacity(zip.len());
         let mut comic_info_index = None;
+        let mut comic_info_is_root = false;
 
         for idx in 0..zip.len() {
             let entry = zip.by_index_raw(idx)?;
@@ -66,8 +67,12 @@ impl<R: Read + Seek> CbzArchive<R> {
             if is_ignored_entry(name) {
                 continue;
             }
-            if is_comic_info(name) && comic_info_index.is_none() {
-                comic_info_index = Some(idx);
+            if is_comic_info(name) {
+                let is_root = !name.contains('/') && !name.contains('\\');
+                if comic_info_index.is_none() || (is_root && !comic_info_is_root) {
+                    comic_info_index = Some(idx);
+                    comic_info_is_root = is_root;
+                }
                 continue;
             }
             if let Some(format) = ImageFormat::from_path(name) {
@@ -170,16 +175,35 @@ fn is_comic_info(name: &str) -> bool {
 }
 
 /// Natural alphanumeric comparison so `page_2.jpg` sorts before `page_10.jpg`.
+/// Handles arbitrarily long digit runs without `u64` overflow and breaks leading-zero ties
+/// deterministically (e.g. `"01"` vs `"1"`).
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let mut ia = a.as_bytes().iter().peekable();
-    let mut ib = b.as_bytes().iter().peekable();
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut ia = 0usize;
+    let mut ib = 0usize;
 
-    while let (Some(&ca), Some(&cb)) = (ia.peek(), ib.peek()) {
+    while ia < ab.len() && ib < bb.len() {
+        let ca = ab[ia];
+        let cb = bb[ib];
         if ca.is_ascii_digit() && cb.is_ascii_digit() {
-            let na = consume_digits(&mut ia);
-            let nb = consume_digits(&mut ib);
-            match na.cmp(&nb) {
-                Ordering::Equal => continue,
+            let a_start = ia;
+            while ia < ab.len() && ab[ia].is_ascii_digit() {
+                ia += 1;
+            }
+            let b_start = ib;
+            while ib < bb.len() && bb[ib].is_ascii_digit() {
+                ib += 1;
+            }
+            let a_run = &ab[a_start..ia];
+            let b_run = &bb[b_start..ib];
+            let a_sig = strip_leading_zeros(a_run);
+            let b_sig = strip_leading_zeros(b_run);
+            match a_sig.len().cmp(&b_sig.len()).then_with(|| a_sig.cmp(b_sig)) {
+                Ordering::Equal => match a_run.len().cmp(&b_run.len()) {
+                    Ordering::Equal => continue,
+                    non_eq => return non_eq,
+                },
                 non_eq => return non_eq,
             }
         }
@@ -187,29 +211,19 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
         let lb = cb.to_ascii_lowercase();
         match la.cmp(&lb) {
             Ordering::Equal => {
-                ia.next();
-                ib.next();
+                ia += 1;
+                ib += 1;
             }
             non_eq => return non_eq,
         }
     }
 
-    ia.count().cmp(&ib.count())
+    (ab.len() - ia).cmp(&(bb.len() - ib))
 }
 
-fn consume_digits<'a, I>(iter: &mut std::iter::Peekable<I>) -> u64
-where
-    I: Iterator<Item = &'a u8>,
-{
-    let mut val: u64 = 0;
-    while let Some(&&b) = iter.peek() {
-        if !b.is_ascii_digit() {
-            break;
-        }
-        val = val.saturating_mul(10).saturating_add(u64::from(b - b'0'));
-        iter.next();
-    }
-    val
+fn strip_leading_zeros(digits: &[u8]) -> &[u8] {
+    let first_nonzero = digits.iter().position(|&b| b != b'0').unwrap_or(digits.len());
+    &digits[first_nonzero..]
 }
 
 #[cfg(test)]
@@ -301,5 +315,15 @@ mod tests {
         let oversized = vec![0u8; 32];
         let err = read_bounded_bytes(oversized.as_slice(), 16, 16).expect_err("expected limit");
         assert!(matches!(err, ArchiveError::EntryTooLarge { limit: 16 }));
+    }
+
+    #[test]
+    fn natural_cmp_handles_long_numbers_and_leading_zeros() {
+        assert_eq!(
+            natural_cmp("100000000000000000001.png", "100000000000000000002.png"),
+            Ordering::Less
+        );
+        assert_eq!(natural_cmp("1.png", "01.png"), Ordering::Less);
+        assert_eq!(natural_cmp("page_2.jpg", "page_10.jpg"), Ordering::Less);
     }
 }

@@ -1,25 +1,31 @@
 //! Shared dialog and preferences UI: Settings, Help cheat sheet, Properties, and Confirm.
 
-use ruka_core::cover_cache::{clear_cover_cache, cover_cache_dir};
 use ruka_core::input::{Action, InputMode, KEYBINDINGS, KeybindingEntry};
 use ruka_core::library::{LibraryEntry, LibraryFilter, LibraryIndex, SortBy, format_utc_timestamp};
 use ruka_core::memory::{gpu_budget_tiers, system_memory_budget};
 use ruka_core::persistence::{PersistedSettings, ThemeMode, default_state_path};
 use ruka_core::reader::{FitMode, ReadingDirection};
 use ruka_core::themes::{BUILTIN_THEMES, BuiltinTheme, ReaderBackdrop, themes_toml_path};
+use ruka_core::tracker::{SyncUnit, TrackerProviderKind};
 use ruka_ui::icons;
-use ruka_ui::primitives::{apply_frost, apply_surface_material, scroll_view, scroll_x_strip};
+use ruka_ui::primitives::{
+    add_folder_dialog_options, apply_frost, apply_surface_material, ghost_icon_button,
+    modal_height, modal_width, scroll_view, scroll_x_strip,
+};
+use ruka_ui::shell::{RukaSidebarSection, build_sidebar_pane, ruka_sidebar_row, scaled_text_style};
 use ruka_ui::theme::{CardRounding, is_color_dark};
 use rune::Color;
-use rune::{El, FileDialogOptions, ScrollSpec, SystemMaterial, Tx, col, el, icon, row, text};
-use rune_kit::shell::{Sidebar, SidebarRow, SidebarSection, SidebarToggle, SplitView, Toolbar};
+use rune::{Cx, El, ScrollSpec, SwipeEdge, SystemMaterial, Tx, col, el, icon, row, text};
+use rune_kit::shell::{SidebarToggle, SplitView, Toolbar};
 use rune_kit::{
-    Badge, Button, ButtonSkin, ButtonVariant, CopyButton, DescriptionList, Dialog, Divider,
-    IconButton, Keybind, Progress, SegmentedControl, Switch, TextInput,
+    Badge, Button, ButtonSkin, ButtonVariant, Callout, CopyButton, DescriptionList, Dialog,
+    Divider, Drawer, IconButton, Keybind, ListRow, Progress, SegmentedControl, Spinner, Switch,
+    TextInput,
 };
 
 use crate::desktop::{install_desktop_entry, install_desktop_icon};
 use crate::state::{CachedKits, ConfirmAction, SettingsTab, State, WorkerOut};
+use crate::tracker_worker::TrackerCmd;
 
 /// Grouped preference card in Apple System Settings / GNOME Adwaita style.
 pub fn pref_group(title: &str, rows: Vec<El>, k: &rune_kit::Kit) -> El {
@@ -39,19 +45,21 @@ pub fn pref_group(title: &str, rows: Vec<El>, k: &rune_kit::Kit) -> El {
         }
     }
 
+    let header_size = if k.touch_controls() { 16.5 } else { 15.0 };
     col()
         .w_full()
         .gap(8.0)
         .child(
             text(title)
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted)
+                .font(scaled_text_style(k.ty.body_medium, header_size, header_size + 5.0, k))
+                .color(k.c.text_base)
                 .px(4.0),
         )
         .child(group)
 }
 
-/// Single preference row with optional leading icon, title, optional subtitle, and trailing control.
+/// Single preference row backed directly by native `rune_kit::ListRow` for consistent
+/// accessibility roles, RTL mirroring, truncation/wrapping, and control-size metrics.
 pub fn pref_row_icon(
     glyph: Option<&'static rune::Icon>,
     title: &str,
@@ -59,40 +67,19 @@ pub fn pref_row_icon(
     control: El,
     k: &rune_kit::Kit,
 ) -> El {
-    let mut copy = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(2.0)
-        .child(text(title).font(k.ty.ui_medium).color(k.c.text_base));
+    let mut row_builder = ListRow::new(title).trailing(control);
     if let Some(sub) = subtitle {
-        copy = copy.child(text(sub).font(k.ty.caption()).color(k.c.text_muted).wrap());
+        row_builder = row_builder.description(sub);
     }
-    let mut r = row()
-        .w_full()
-        .px(14.0)
-        .py(11.0)
-        .gap(12.0)
-        .center_y();
     if let Some(g) = glyph {
-        r = r.child(icon(g, 16.0).color(k.c.icon_muted));
+        row_builder = row_builder.leading(icon(g, 16.0).color(k.c.icon_muted));
     }
-    r.child(copy).child(control)
+    row_builder.build(k)
 }
 
 /// Single preference row with title, optional subtitle, and trailing control.
 pub fn pref_row(title: &str, subtitle: Option<&str>, control: El, k: &rune_kit::Kit) -> El {
     pref_row_icon(None, title, subtitle, control, k)
-}
-
-fn danger_button_skin(k: &rune_kit::Kit) -> ButtonSkin {
-    ButtonSkin {
-        fill: k.c.danger.bg,
-        hover: k.c.danger.bg.alpha((k.c.danger.bg.a + 0.14).min(1.0)),
-        ring: Some((1.0, k.c.danger.border)),
-        ink: k.c.danger.fg,
-        icon: k.c.danger.fg,
-        ..ButtonSkin::for_variant(k, ButtonVariant::Ghost)
-    }
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -245,11 +232,7 @@ fn add_folder_button(label: &str, k: &rune_kit::Kit) -> El {
     Button::new(label)
         .icon(&icons::PLUS)
         .on_press(|_: &mut State, tx: &mut Tx| {
-            let opts = FileDialogOptions {
-                title: "Select Manga/Comic Folder".into(),
-                ..Default::default()
-            };
-            tx.open_folder(opts, |st: &mut State, res, _| {
+            tx.open_folder(add_folder_dialog_options(), |st: &mut State, res, _| {
                 if let Ok(Some(path)) = res {
                     st.scan_folder(path);
                 }
@@ -259,7 +242,7 @@ fn add_folder_button(label: &str, k: &rune_kit::Kit) -> El {
 }
 
 fn reveal_button(path: std::path::PathBuf, help: &str, k: &rune_kit::Kit) -> El {
-    IconButton::new(&icons::FOLDER_OPEN)
+    ghost_icon_button(&icons::FOLDER_OPEN)
         .help(help)
         .on_press(move |_: &mut State, tx: &mut Tx| {
             let _ = tx.reveal_path(&path);
@@ -274,18 +257,19 @@ fn settings_pane_content(
     neutral_kit: &rune_kit::Kit,
 ) -> El {
     let vim_on = s.input_mode == InputMode::Vim;
+    let title_size = if k.touch_controls() { 22.0 } else { 20.0 };
     let heading = col()
         .w_full()
-        .gap(6.0)
+        .gap(8.0)
         .child(
             row()
                 .w_full()
                 .gap(10.0)
                 .center_y()
-                .child(icon(s.settings_tab.icon(), 18.0).color(k.c.text_accent))
+                .child(icon(s.settings_tab.icon(), 20.0).color(k.c.text_accent))
                 .child(
                     text(s.settings_tab.label())
-                        .font(k.ty.body_medium)
+                        .font(scaled_text_style(k.ty.body_medium, title_size, title_size + 6.0, k))
                         .color(k.c.text_base),
                 ),
         )
@@ -380,8 +364,8 @@ fn settings_pane_content(
                         .px(6.0)
                         .py(6.0)
                         .gap(4.0)
-                        .child(el().w_full().h(4.0).radius(2.0).fill(k.c.text_muted))
-                        .child(el().w(34.0).h(3.0).radius(2.0).fill(k.c.bg_accent)),
+                        .child(el().w_full().h(4.0).radius(k.radius.xs).fill(k.c.text_muted))
+                        .child(el().w(34.0).h(3.0).radius(k.radius.xs).fill(k.c.bg_accent)),
                 );
 
             let blur_switch = Switch::new(s.transparency_blur)
@@ -448,11 +432,13 @@ fn settings_pane_content(
             }
             if let Some(err) = s.custom_themes_error.as_deref() {
                 custom_rows.push(
-                    col()
-                        .w_full()
-                        .px(14.0)
-                        .py(10.0)
-                        .child(text(err).font(k.ty.caption()).color(k.c.danger.fg).wrap()),
+                    col().w_full().px(14.0).py(10.0).child(
+                        Callout::danger()
+                            .title("themes.toml error")
+                            .description(err)
+                            .wrap_anywhere()
+                            .build(k),
+                    ),
                 );
             }
 
@@ -632,7 +618,7 @@ fn settings_pane_content(
                 .center_y()
                 .child(Badge::new(format!("{}%", (s.zoom_level * 100.0).round() as u32)).build(k))
                 .child(
-                    IconButton::new(&icons::REFRESH)
+                    ghost_icon_button(&icons::REFRESH)
                         .help("Reset Saved Zoom to 100%")
                         .disabled((s.zoom_level - 1.0).abs() < 0.01 && (s.webtoon_zoom - 1.0).abs() < 0.01)
                         .on_press(|st: &mut State, tx: &mut Tx| {
@@ -659,6 +645,14 @@ fn settings_pane_content(
 
             let incognito_switch = Switch::new(s.incognito)
                 .on_toggle(|st: &mut State| st.toggle_incognito())
+                .build(k);
+
+            let auto_hide_toolbar_switch = Switch::new(s.auto_hide_toolbar)
+                .on_toggle(|st: &mut State| {
+                    st.auto_hide_toolbar = !st.auto_hide_toolbar;
+                    st.toolbar_hovered = false;
+                    st.schedule_save();
+                })
                 .build(k);
 
             let vim_switch = Switch::new(vim_on)
@@ -702,7 +696,7 @@ fn settings_pane_content(
                             k,
                         ),
                         pref_row_icon(
-                            Some(&icons::GRID),
+                            Some(&icons::ASPECT_RATIO),
                             "Wide Spread Ratio",
                             Some("Width/height threshold for solo spreads"),
                             ratio_control,
@@ -722,7 +716,7 @@ fn settings_pane_content(
                             k,
                         ),
                         pref_row_icon(
-                            Some(&icons::FIT),
+                            Some(&icons::PADDING_X),
                             "Side Padding",
                             None,
                             webtoon_pad_control,
@@ -749,6 +743,13 @@ fn settings_pane_content(
                             k,
                         ),
                         pref_row_icon(
+                            Some(&icons::SIDEBAR),
+                            "Auto-Hide Reader Toolbar",
+                            Some("Hide top bar while reading; hover top edge to reveal"),
+                            auto_hide_toolbar_switch,
+                            k,
+                        ),
+                        pref_row_icon(
                             Some(&icons::KEYBOARD),
                             "Vim Mode",
                             Some("h/j/k/l, counts, marks, and :commands"),
@@ -758,6 +759,226 @@ fn settings_pane_content(
                     ],
                     k,
                 ))
+        }
+        SettingsTab::Trackers => {
+            let provider_row = |provider: TrackerProviderKind, connected: bool| {
+                let effective_client_id = match provider {
+                    TrackerProviderKind::AniList => s.effective_anilist_client_id(),
+                };
+                let badge = Badge::new(if connected { "Connected" } else { "Not connected" }).build(k);
+                let action_btn = if connected {
+                    Button::new("Disconnect")
+                        .skin(ButtonSkin::for_variant(k, ButtonVariant::Danger))
+                        .on_press(move |st: &mut State| st.disconnect_tracker(provider))
+                        .build(k)
+                } else {
+                    Button::new("Connect")
+                        .skin(ButtonSkin::for_variant(k, ButtonVariant::Submit))
+                        .on_press(move |st: &mut State| {
+                            let client_id = match provider {
+                                TrackerProviderKind::AniList => st.effective_anilist_client_id(),
+                            };
+                            if client_id.is_empty() {
+                                st.show_toast(format!(
+                                    "{} login isn't enabled in this build yet (missing app Client ID)",
+                                    provider.label()
+                                ));
+                                return;
+                            }
+                            if let Some(tx) = &st.tracker_tx {
+                                let _ = tx.send(TrackerCmd::StartOAuth {
+                                    provider,
+                                    client_id,
+                                });
+                            }
+                        })
+                        .build(k)
+                };
+                let subtitle = if connected {
+                    "Synced automatically when you finish a volume or chapter"
+                } else if effective_client_id.is_empty() {
+                    "Ready to link once this build has a registered app ID"
+                } else {
+                    "Opens your browser to sign in and authorize Ruka"
+                };
+                pref_row(
+                    provider.label(),
+                    Some(subtitle),
+                    row().gap(8.0).center_y().child(badge).child(action_btn),
+                    k,
+                )
+            };
+
+            let mut account_rows = vec![provider_row(TrackerProviderKind::AniList, s.anilist_connected)];
+            if s.anilist_connected
+                && let Some(viewer) = out.and_then(|o| o.anilist_viewer.as_ref())
+            {
+                let avatar_el = el()
+                    .size(32.0, 32.0)
+                    .shrink()
+                    .radius(16.0)
+                    .continuous_corners()
+                    .clip_rounded(16.0)
+                    .fill(k.c.layer_02)
+                    .border(1.0, k.c.border_muted)
+                    .child(match out.and_then(|o| o.anilist_avatar.as_ref()) {
+                        Some(img) => ruka_ui::image_pipeline::cover_el(img),
+                        None => el()
+                            .w_full()
+                            .h_full()
+                            .center()
+                            .child(icon(&icons::ANILIST, 14.0).color(k.c.icon_faint)),
+                    });
+                let profile_row = row()
+                    .w_full()
+                    .px(14.0)
+                    .py(10.0)
+                    .gap(10.0)
+                    .center_y()
+                    .child(avatar_el)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(1.0)
+                            .child(
+                                text(&viewer.name)
+                                    .font(k.ty.body_medium)
+                                    .color(k.c.text_base),
+                            )
+                            .child(
+                                text(format!("AniList ID #{}", viewer.id))
+                                    .font(k.ty.caption())
+                                    .color(k.c.text_muted),
+                            ),
+                    )
+                    .child(
+                        Button::new("Profile")
+                            .on_press({
+                                let url = format!("https://anilist.co/user/{}", viewer.id);
+                                move |_: &mut State, tx: &mut Tx| {
+                                    let _ = tx.open_url_redacted(&url);
+                                }
+                            })
+                            .build(k),
+                    );
+                account_rows.push(profile_row);
+            }
+            let accounts_group = pref_group("Tracking Account", account_rows, k);
+
+            let mut binding_rows: Vec<El> = Vec::new();
+            let mut bindings: Vec<_> = s.tracker_bindings.iter().collect();
+            bindings.sort_by(|a, b| a.0.cmp(b.0));
+            for (series_key, binding) in bindings {
+                let key_owned = series_key.clone();
+                let desc = format!(
+                    "{} #{} · Tracks by {}",
+                    binding.provider.label(),
+                    binding.media_id,
+                    binding.sync_unit.label()
+                );
+                binding_rows.push(pref_row(
+                    &binding.title_snapshot,
+                    Some(&desc),
+                    Button::new("Unlink")
+                        .on_press(move |st: &mut State| st.unlink_series_tracker(&key_owned))
+                        .build(k),
+                    k,
+                ));
+            }
+            if binding_rows.is_empty() {
+                binding_rows.push(
+                    col().w_full().px(14.0).py(10.0).child(
+                        text("No series linked yet. Open a Series and click Track on AniList.")
+                            .font(k.ty.caption())
+                            .color(k.c.text_muted),
+                    ),
+                );
+            }
+
+            let lock_enabled = s.app_lock.is_some();
+            let lock_input = TextInput::new(&s.lock_setup_input)
+                .placeholder("Min 4 chars")
+                .width(Some(160.0))
+                .on_edit(|st: &mut State| &mut st.lock_setup_input)
+                .build(k);
+            let mut lock_actions = row().gap(6.0).center_y().child(lock_input).child(
+                Button::new(if lock_enabled { "Update" } else { "Enable" })
+                    .on_press(|st: &mut State| st.enable_app_lock())
+                    .build(k),
+            );
+            if lock_enabled {
+                lock_actions = lock_actions.child(
+                    Button::new("Lock Now")
+                        .on_press(|st: &mut State| st.lock_app())
+                        .build(k),
+                );
+            }
+            let mut lock_rows = vec![pref_row(
+                "App Lock",
+                Some("Passcode-protected startup lock"),
+                lock_actions,
+                k,
+            )];
+            if lock_enabled {
+                lock_rows.push(pref_row(
+                    "Disable App Lock",
+                    Some("Remove passcode protection on startup"),
+                    Button::new("Disable")
+                        .skin(ButtonSkin::for_variant(k, ButtonVariant::Danger))
+                        .on_press(|st: &mut State| st.disable_app_lock())
+                        .build(k),
+                    k,
+                ));
+            }
+            if let Some(err) = s.lock_setup_error.as_deref() {
+                lock_rows.push(
+                    col()
+                        .w_full()
+                        .px(14.0)
+                        .py(8.0)
+                        .child(Callout::danger().description(err).build(k)),
+                );
+            }
+
+            let queue_count = s.tracker_queue.len();
+            let queue_badge = if queue_count == 0 && s.anilist_connected {
+                "All caught up".to_owned()
+            } else {
+                format!("{queue_count} pending")
+            };
+            let mut sync_rows = vec![pref_row(
+                "Offline Sync Queue",
+                Some("Finished volumes and chapters sync automatically when online"),
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(Badge::new(queue_badge).build(k))
+                    .child(
+                        Button::new("Sync Now")
+                            .disabled(queue_count == 0)
+                            .on_press(|st: &mut State| st.flush_tracker_queue())
+                            .build(k),
+                    ),
+                k,
+            )];
+            if let Some(status) = out.and_then(|o| o.tracker_status.as_deref()) {
+                sync_rows.push(
+                    col()
+                        .w_full()
+                        .px(14.0)
+                        .py(8.0)
+                        .child(Callout::info().description(status).build(k)),
+                );
+            }
+
+            col()
+                .w_full()
+                .gap(16.0)
+                .child(accounts_group)
+                .child(pref_group("Sync Queue", sync_rows, k))
+                .child(pref_group("Linked Series", binding_rows, k))
+                .child(pref_group("Privacy & App Lock", lock_rows, k))
         }
         SettingsTab::Shortcuts => {
             let mode_control = SegmentedControl::new(
@@ -809,14 +1030,6 @@ fn settings_pane_content(
                 .child(build_group("Library & Window", "app"))
         }
         SettingsTab::Libraries => {
-            let group_switch = Switch::new(s.group_series)
-                .on_toggle(|st: &mut State| {
-                    st.group_series = !st.group_series;
-                    st.selected_series = None;
-                    st.schedule_save();
-                })
-                .build(k);
-
             let card_size_control = SegmentedControl::new(
                 &ruka_core::library::CardSize::LABELS,
                 Some(s.card_size.index()),
@@ -921,13 +1134,14 @@ fn settings_pane_content(
                     .gap(4.0)
                     .child(reveal_button(reveal_path, "Reveal in File Manager", k))
                     .child(
-                        IconButton::new(&icons::REFRESH)
+                        ghost_icon_button(&icons::REFRESH)
                             .help("Rescan Folder")
                             .on_press(move |st: &mut State| st.scan_folder(rescan_path.clone()))
                             .build(k),
                     )
                     .child(
                         IconButton::new(&icons::TRASH)
+                            .variant(rune_kit::IconButtonVariant::GhostDanger)
                             .help("Remove Folder")
                             .on_press(move |st: &mut State| {
                                 st.library_folders.retain(|p| p != &remove_path);
@@ -963,17 +1177,13 @@ fn settings_pane_content(
                             .center_y()
                             .child(Badge::new(format_bytes(cache_bytes)).build(k))
                             .child(
-                                IconButton::new(&icons::TRASH)
+                                ghost_icon_button(&icons::TRASH)
                                     .help("Clear Cover Cache")
                                     .on_press(|st: &mut State| {
-                                        let _ = clear_cover_cache(&cover_cache_dir());
-                                        if let Ok(mut guard) = st.out.lock() {
-                                            guard.cover_cache_bytes = 0;
-                                        }
                                         if let Some(tx) = &st.import_tx {
-                                            let _ = tx.send(crate::state::ImportCmd::RefreshStats);
+                                            let _ = tx.send(crate::state::ImportCmd::ClearCoverCache);
                                         }
-                                        st.show_toast("Cover cache cleared");
+                                        st.show_toast("Clearing cover cache…");
                                     })
                                     .build(k),
                             ),
@@ -992,7 +1202,7 @@ fn settings_pane_content(
                     pref_row(
                         "Reading Progress",
                         Some("Reset last-read pages, bookmarks, and Vim marks for all volumes"),
-                        IconButton::new(&icons::REFRESH)
+                        ghost_icon_button(&icons::REFRESH)
                             .help("Reset Reading Progress")
                             .on_press(|st: &mut State| {
                                 st.confirm_action = Some(ConfirmAction::ResetProgress);
@@ -1004,6 +1214,7 @@ fn settings_pane_content(
                         "Library Index",
                         Some("Remove all indexed CBZ entries and metadata (files stay on disk)"),
                         IconButton::new(&icons::TRASH)
+                            .variant(rune_kit::IconButtonVariant::GhostDanger)
                             .help("Clear Library Index")
                             .on_press(|st: &mut State| {
                                 st.confirm_action = Some(ConfirmAction::ClearLibrary);
@@ -1017,7 +1228,7 @@ fn settings_pane_content(
 
             let count_badge = Badge::new(format!("{}", s.remote_sources.len())).build(k);
             let remote_sub = if s.remote_sources.is_empty() {
-                "No Komga, OPDS, or WebDAV sources configured (Phase 5)"
+                "No remote sources configured yet"
             } else {
                 "Configured remote sources sync progress and chapters"
             };
@@ -1028,12 +1239,6 @@ fn settings_pane_content(
                 .child(pref_group(
                     "Library Display",
                     vec![
-                        pref_row(
-                            "Group by Series",
-                            Some("Group volumes by ComicInfo series, override, or parent folder"),
-                            group_switch,
-                            k,
-                        ),
                         pref_row(
                             "Card Size",
                             Some("Adjust manga cover card dimensions across library views"),
@@ -1155,7 +1360,7 @@ fn settings_pane_content(
                     vec![
                         pref_row(
                             "Linux Desktop Entry",
-                            Some("Install ~/.local/share/applications/ruka.desktop for .cbz file associations"),
+                            Some("Install .desktop entry for .cbz file associations"),
                             Button::new("Install Entry")
                                 .icon(&icons::DOWNLOAD)
                                 .on_press(|st: &mut State| {
@@ -1176,7 +1381,7 @@ fn settings_pane_content(
                         ),
                         pref_row(
                             "Application Icon",
-                            Some("Install scalable SVG icon to ~/.local/share/icons/hicolor/scalable/apps/ruka.svg"),
+                            Some("Install scalable SVG icon into your user icon theme"),
                             Button::new("Install Icon")
                                 .icon(&icons::DOWNLOAD)
                                 .on_press(|st: &mut State| match install_desktop_icon() {
@@ -1219,62 +1424,63 @@ pub fn settings_modal(
     if !s.settings_open {
         return;
     }
-    let ks: &rune_kit::Kit = &kits.glass;
-    let dialog_w = (viewport[0] - 48.0).clamp(520.0, 1080.0);
-    let dialog_h = (viewport[1] - 48.0).clamp(400.0, 740.0);
+    let ks: &rune_kit::Kit = &kits.main;
+    let dialog_w = modal_width(viewport[0], 1080.0);
+    let dialog_h = modal_height(viewport[1], 740.0);
 
-    let pref_section = SidebarSection::new("Preferences")
+    let pref_section = RukaSidebarSection::new("Preferences")
         .row(
-            SidebarRow::new(SettingsTab::Appearance.label())
+            ruka_sidebar_row(SettingsTab::Appearance.label(), ks)
                 .icon(SettingsTab::Appearance.icon())
                 .selected(s.settings_tab == SettingsTab::Appearance)
                 .on_select(|st: &mut State, _| st.settings_tab = SettingsTab::Appearance)
-                .build(&ks),
+                .build(ks),
         )
         .row(
-            SidebarRow::new(SettingsTab::Reader.label())
+            ruka_sidebar_row(SettingsTab::Reader.label(), ks)
                 .icon(SettingsTab::Reader.icon())
                 .selected(s.settings_tab == SettingsTab::Reader)
                 .on_select(|st: &mut State, _| st.settings_tab = SettingsTab::Reader)
-                .build(&ks),
+                .build(ks),
         )
         .row(
-            SidebarRow::new(SettingsTab::Libraries.label())
+            ruka_sidebar_row(SettingsTab::Libraries.label(), ks)
                 .icon(SettingsTab::Libraries.icon())
                 .selected(s.settings_tab == SettingsTab::Libraries)
                 .on_select(|st: &mut State, _| st.settings_tab = SettingsTab::Libraries)
-                .build(&ks),
+                .build(ks),
+        )
+        .row(
+            ruka_sidebar_row(SettingsTab::Trackers.label(), ks)
+                .icon(SettingsTab::Trackers.icon())
+                .selected(s.settings_tab == SettingsTab::Trackers)
+                .on_select(|st: &mut State, _| st.settings_tab = SettingsTab::Trackers)
+                .build(ks),
         );
 
-    let system_section = SidebarSection::new("Input & System")
+    let system_section = RukaSidebarSection::new("Input & System")
         .row(
-            SidebarRow::new(SettingsTab::Shortcuts.label())
+            ruka_sidebar_row(SettingsTab::Shortcuts.label(), ks)
                 .icon(SettingsTab::Shortcuts.icon())
                 .selected(s.settings_tab == SettingsTab::Shortcuts)
                 .on_select(|st: &mut State, _| st.settings_tab = SettingsTab::Shortcuts)
-                .build(&ks),
+                .build(ks),
         )
         .row(
-            SidebarRow::new(SettingsTab::About.label())
+            ruka_sidebar_row(SettingsTab::About.label(), ks)
                 .icon(SettingsTab::About.icon())
                 .selected(s.settings_tab == SettingsTab::About)
                 .on_select(|st: &mut State, _| st.settings_tab = SettingsTab::About)
-                .build(&ks),
+                .build(ks),
         );
 
-    // `SplitView` paints `ks.c.bg_deep` once behind the entire Settings shell (including the
-    // sidebar header band, toolbar strip, and sidebar body), and `clipped_shell` attaches one
-    // compositor blur region (`ext_background_effect_v1`) covering the entire dialog seamlessly.
-    let sidebar_el = Sidebar::new()
-        .section(pref_section)
-        .section(system_section)
-        .build(&ks);
+    let sidebar_el = build_sidebar_pane(vec![pref_section], vec![system_section], None, ks);
 
-    let close_btn = IconButton::new(&icons::CLOSE)
+    let close_btn = ghost_icon_button(&icons::CLOSE)
         .help("Close Preferences")
         .shortcut("Esc")
         .on_press(|st: &mut State| st.settings_open = false)
-        .build(&ks);
+        .build(ks);
 
     let toolbar = Toolbar::new()
         .title("Preferences")
@@ -1298,7 +1504,7 @@ pub fn settings_modal(
         .titlebar_inset(0.0)
         .window_drag(false)
         .reduced_motion(reduced_motion)
-        .main_min_width(320.0)
+        .main_min_width(240.0)
         .sidebar_toggle(
             SidebarToggle::new()
                 .in_header()
@@ -1311,7 +1517,7 @@ pub fn settings_modal(
             "settings-inspector-pane",
         )
         .region_labels("Settings categories", "Settings options")
-        .build(&ks);
+        .build(ks);
 
     // Apply BOTH in-window `backdrop_blur` (to blur Ruka's own sidebar/covers behind the modal)
     // and compositor `system_material` (to blur the desktop behind the window via Wayland).
@@ -1323,9 +1529,9 @@ pub fn settings_modal(
                 .continuous_corners()
                 .clip_rounded(ks.radius.lg)
                 .child(split),
-            &ks,
+            ks,
         ),
-        &ks,
+        ks,
         SystemMaterial::Popover,
     );
 
@@ -1355,7 +1561,7 @@ pub fn help_modal(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
     let mut rows = Vec::with_capacity(KEYBINDINGS.len() + 1);
     rows.push(pref_row(
         "Active Input Mode",
-        Some("Toggle Standard / Vim mode in Preferences -> Reader"),
+        Some("Toggle Standard / Vim mode in Preferences → Reader"),
         mode_badge,
         k,
     ));
@@ -1371,16 +1577,14 @@ pub fn help_modal(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
         .py(16.0)
         .child(pref_group("Shortcuts", rows, k));
 
+    let vw = f32::from_bits(s.last_viewport_width.load(std::sync::atomic::Ordering::Relaxed)).max(320.0);
+    let vh = f32::from_bits(s.last_viewport_height.load(std::sync::atomic::Ordering::Relaxed)).max(320.0);
     Dialog::new("help-dialog", "Keyboard Shortcuts")
         .open(true)
-        .width(520.0)
-        .height(500.0)
+        .width(modal_width(vw, 520.0))
+        .height(modal_height(vh, 520.0))
         .on_close(|st: &mut State| st.help_open = false)
-        .child(apply_surface_material(
-            apply_frost(scroll_view(ScrollSpec::default(), body, k), k),
-            k,
-            SystemMaterial::Popover,
-        ))
+        .child(apply_frost(scroll_view(ScrollSpec::default(), body, k), k))
         .build(k, overlays);
 }
 
@@ -1438,7 +1642,7 @@ pub fn details_modal(
         format!("{} pages · Unread", entry.page_count)
     };
 
-    let mut badges = row().gap(6.0).wrap();
+    let mut badges = row().w_full().min_w(0.0).gap(6.0).flex_wrap();
     if let Some(series) = entry.series.as_deref() {
         badges = badges.child(Badge::new(series).build(k));
     }
@@ -1471,7 +1675,7 @@ pub fn details_modal(
 
     let actions = row()
         .gap(8.0)
-        .wrap()
+        .flex_wrap()
         .child(
             Button::new(if entry.last_page > 0 {
                 "Continue"
@@ -1487,7 +1691,7 @@ pub fn details_modal(
             .build(k),
         )
         .child(
-            IconButton::new(&icons::REFRESH)
+            ghost_icon_button(&icons::REFRESH)
                 .help("Start from Beginning")
                 .disabled(!exists)
                 .on_press(move |st: &mut State| {
@@ -1498,7 +1702,7 @@ pub fn details_modal(
                 .build(k),
         )
         .child(
-            IconButton::new(&icons::FOLDER_OPEN)
+            ghost_icon_button(&icons::FOLDER_OPEN)
                 .help("Reveal in File Manager")
                 .disabled(!exists)
                 .on_press(move |_: &mut State, tx: &mut Tx| {
@@ -1507,7 +1711,7 @@ pub fn details_modal(
                 .build(k),
         )
         .child(
-            IconButton::new(&icons::INFO)
+            ghost_icon_button(&icons::FILE_TEXT)
                 .help("Properties…")
                 .on_press(move |st: &mut State| {
                     st.details_path = None;
@@ -1548,16 +1752,14 @@ pub fn details_modal(
         ));
     }
 
+    let vw = f32::from_bits(s.last_viewport_width.load(std::sync::atomic::Ordering::Relaxed)).max(320.0);
+    let vh = f32::from_bits(s.last_viewport_height.load(std::sync::atomic::Ordering::Relaxed)).max(320.0);
     Dialog::new("details-dialog", "Details")
         .open(true)
-        .width(560.0)
-        .height(420.0)
+        .width(modal_width(vw, 560.0))
+        .height(modal_height(vh, 460.0))
         .on_close(|st: &mut State| st.details_path = None)
-        .child(apply_surface_material(
-            apply_frost(scroll_view(ScrollSpec::default(), body_col, k), k),
-            k,
-            SystemMaterial::Popover,
-        ))
+        .child(apply_frost(scroll_view(ScrollSpec::default(), body_col, k), k))
         .build(k, overlays);
 }
 
@@ -1646,25 +1848,26 @@ pub fn properties_modal(
         k,
     ));
 
+    let vw = f32::from_bits(s.last_viewport_width.load(std::sync::atomic::Ordering::Relaxed)).max(320.0);
+    let vh = f32::from_bits(s.last_viewport_height.load(std::sync::atomic::Ordering::Relaxed)).max(320.0);
     Dialog::new("properties-dialog", "Properties")
         .open(true)
-        .width(500.0)
-        .height(460.0)
+        .width(modal_width(vw, 500.0))
+        .height(modal_height(vh, 480.0))
         .on_close(|st: &mut State| st.properties_path = None)
-        .child(apply_surface_material(
-            apply_frost(scroll_view(ScrollSpec::default(), body_col, k), k),
-            k,
-            SystemMaterial::Popover,
-        ))
+        .child(apply_frost(scroll_view(ScrollSpec::default(), body_col, k), k))
         .build(k, overlays);
 }
 
-pub fn bookmarks_drawer_modal(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
-    if !s.bookmarks_drawer_open {
-        return;
-    }
+pub fn bookmarks_drawer_modal(
+    s: &State,
+    k: &rune_kit::Kit,
+    cx: &Cx<State>,
+    overlays: &mut Vec<El>,
+) {
     let mut pages: Vec<usize> = s.bookmarks.iter().copied().collect();
     pages.sort_unstable();
+    let has_bookmarks = !pages.is_empty();
 
     let body = if pages.is_empty() {
         col()
@@ -1685,13 +1888,14 @@ pub fn bookmarks_drawer_modal(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<E
                 .child(
                     Button::new("Jump")
                         .on_press(move |st: &mut State| {
-                            st.bookmarks_drawer_open = false;
+                            st.set_bookmarks_drawer_open(false);
                             st.jump_to_page(page);
                         })
                         .build(k),
                 )
                 .child(
                     IconButton::new(&icons::TRASH)
+                        .variant(rune_kit::IconButtonVariant::GhostDanger)
                         .help("Remove Bookmark")
                         .on_press(move |st: &mut State| st.remove_bookmark(page))
                         .build(k),
@@ -1700,30 +1904,31 @@ pub fn bookmarks_drawer_modal(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<E
         }
         col()
             .w_full()
-            .px(16.0)
-            .py(14.0)
-            .gap(12.0)
+            .px(12.0)
+            .py(12.0)
             .child(pref_group("Saved Pages", rows, k))
-            .child(
-                row().w_full().justify_end().child(
-                    Button::new("Clear All")
-                        .on_press(|st: &mut State| st.clear_bookmarks())
-                        .build(k),
-                ),
-            )
     };
 
-    Dialog::new("bookmarks-drawer", "Bookmarks")
-        .open(true)
-        .width(420.0)
-        .height(420.0)
-        .on_close(|st: &mut State| st.bookmarks_drawer_open = false)
-        .child(apply_surface_material(
-            apply_frost(scroll_view(ScrollSpec::default(), body, k), k),
-            k,
-            SystemMaterial::Popover,
-        ))
-        .build(k, overlays);
+    let vw = f32::from_bits(s.last_viewport_width.load(std::sync::atomic::Ordering::Relaxed)).max(320.0);
+    let mut drawer = Drawer::new("bookmarks", &s.bookmarks_drawer)
+        .edge(SwipeEdge::Right)
+        .width(modal_width(vw, 340.0))
+        .title("Bookmarks")
+        .label("Bookmarks drawer")
+        .reduced_motion(s.reduced_motion.load(std::sync::atomic::Ordering::Relaxed))
+        .bind(|st: &mut State| &mut st.bookmarks_drawer)
+        .child(scroll_view(ScrollSpec::default(), body, k));
+    if has_bookmarks {
+        drawer = drawer.footer(
+            row().w_full().justify_end().child(
+                Button::new("Clear All")
+                    .skin(ButtonSkin::for_variant(k, ButtonVariant::Danger))
+                    .on_press(|st: &mut State| st.clear_bookmarks())
+                    .build(k),
+            ),
+        );
+    }
+    drawer.build(k, cx, overlays);
 }
 
 pub fn vim_command_bar(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
@@ -1774,42 +1979,39 @@ pub fn series_dialog_modal(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>)
     let content = col()
         .w_full()
         .px(20.0)
-        .py(18.0)
-        .gap(14.0)
+        .py(16.0)
+        .gap(12.0)
         .child(
             text("Manual series names override ComicInfo and directory grouping. Leave blank to revert.")
                 .font(k.ty.caption())
                 .color(k.c.text_muted)
                 .wrap(),
         )
-        .child(input)
+        .child(input);
+    let footer = row()
+        .w_full()
+        .justify_end()
+        .gap(8.0)
         .child(
-            row()
-                .w_full()
-                .justify_end()
-                .gap(8.0)
-                .child(
-                    Button::new("Cancel")
-                        .on_press(|st: &mut State| st.series_dialog_paths = None)
-                        .build(k),
-                )
-                .child(
-                    Button::new("Save")
-                        .on_press(|st: &mut State| st.apply_series_dialog())
-                        .build(k),
-                ),
+            Button::new("Cancel")
+                .on_press(|st: &mut State| st.series_dialog_paths = None)
+                .build(k),
+        )
+        .child(
+            Button::new("Save")
+                .skin(ButtonSkin::for_variant(k, ButtonVariant::Submit))
+                .on_press(|st: &mut State| st.apply_series_dialog())
+                .build(k),
         );
 
+    let vw = f32::from_bits(s.last_viewport_width.load(std::sync::atomic::Ordering::Relaxed)).max(320.0);
     Dialog::new("series-dialog", title)
         .open(true)
-        .width(420.0)
-        .height(210.0)
+        .width(modal_width(vw, 420.0))
+        .fit()
         .on_close(|st: &mut State| st.series_dialog_paths = None)
-        .child(apply_surface_material(
-            apply_frost(content, k),
-            k,
-            SystemMaterial::Popover,
-        ))
+        .child(apply_frost(content, k))
+        .footer(footer)
         .build(k, overlays);
 }
 
@@ -1817,60 +2019,74 @@ pub fn confirm_modal(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
     let Some(action) = s.confirm_action.clone() else {
         return;
     };
-    let (title, body, confirm_label, is_danger): (String, String, &'static str, bool) =
-        match &action {
-            ConfirmAction::ResetProgress => (
-                "Reset Reading Progress?".to_owned(),
-                "This will reset the last-read page, bookmarks, and marks for all volumes.".to_owned(),
-                "Reset Progress",
-                true,
-            ),
-            ConfirmAction::ClearLibrary => (
-                "Clear Library Index?".to_owned(),
-                "This removes all entries from Ruka. Your CBZ files on disk are not deleted.".to_owned(),
-                "Clear Library",
-                true,
-            ),
-            ConfirmAction::ResetSettings => (
-                "Reset Preferences?".to_owned(),
-                "This restores all appearance, reader, and library preferences to their defaults.".to_owned(),
-                "Reset to Defaults",
-                true,
-            ),
-            ConfirmAction::RemoveBooks(paths) => {
-                if paths.len() == 1 {
-                    let name = paths[0]
-                        .file_stem()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("this book");
-                    (
-                        format!("Remove \"{name}\"?"),
-                        "Removes this entry from Ruka. Your CBZ file on disk is not deleted."
-                            .to_owned(),
-                        "Remove",
-                        true,
-                    )
-                } else {
-                    (
-                        format!("Remove {} Books?", paths.len()),
-                        "Removes these entries from Ruka. Your CBZ files on disk are not deleted."
-                            .to_owned(),
-                        "Remove All",
-                        true,
-                    )
-                }
+    let (title, body, confirm_label, cancel_label, is_danger): (
+        String,
+        String,
+        &'static str,
+        &'static str,
+        bool,
+    ) = match &action {
+        ConfirmAction::ResetProgress => (
+            "Reset Reading Progress?".to_owned(),
+            "This will reset the last-read page, bookmarks, and marks for all volumes.".to_owned(),
+            "Reset Progress",
+            "Cancel",
+            true,
+        ),
+        ConfirmAction::ClearLibrary => (
+            "Clear Library Index?".to_owned(),
+            "This removes all entries from Ruka. Your CBZ files on disk are not deleted.".to_owned(),
+            "Clear Library",
+            "Cancel",
+            true,
+        ),
+        ConfirmAction::ResetSettings => (
+            "Reset Preferences?".to_owned(),
+            "This restores all appearance, reader, and library preferences to their defaults."
+                .to_owned(),
+            "Reset to Defaults",
+            "Cancel",
+            true,
+        ),
+        ConfirmAction::RemoveBooks(paths) => {
+            if paths.len() == 1 {
+                let name = paths[0]
+                    .file_stem()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("this book");
+                (
+                    format!("Remove \"{name}\"?"),
+                    "Removes this entry from Ruka. Your CBZ file on disk is not deleted."
+                        .to_owned(),
+                    "Remove",
+                    "Cancel",
+                    true,
+                )
+            } else {
+                (
+                    format!("Remove {} Books?", paths.len()),
+                    "Removes these entries from Ruka. Your CBZ files on disk are not deleted."
+                        .to_owned(),
+                    "Remove All",
+                    "Cancel",
+                    true,
+                )
             }
-        };
+        }
+    };
     let confirm_btn = {
         let mut b = Button::new(confirm_label);
         if is_danger {
-            b = b.skin(danger_button_skin(k));
+            b = b.skin(ButtonSkin::for_variant(k, ButtonVariant::Danger));
+        } else {
+            b = b.skin(ButtonSkin::for_variant(k, ButtonVariant::Submit));
         }
         b.on_press(move |st: &mut State| {
             st.confirm_action = None;
             match action.clone() {
                 ConfirmAction::ResetProgress => {
                     st.progress_meta.clear();
+                    st.progress_version = st.progress_version.wrapping_add(1);
                     st.bookmarks.clear();
                     st.bookmarks_by_path.clear();
                     st.marks_by_path.clear();
@@ -1893,7 +2109,10 @@ pub fn confirm_modal(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
                 ConfirmAction::ClearLibrary => {
                     st.selected_paths.clear();
                     st.selected_series = None;
+                    st.details_path = None;
+                    st.properties_path = None;
                     st.progress_meta.clear();
+                    st.progress_version = st.progress_version.wrapping_add(1);
                     st.bookmarks.clear();
                     st.bookmarks_by_path.clear();
                     st.marks_by_path.clear();
@@ -1903,6 +2122,7 @@ pub fn confirm_modal(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
                     if let Ok(mut out) = st.out.lock() {
                         out.library = LibraryIndex::default();
                         out.covers.clear();
+                        out.cover_lru.clear();
                         out.missing_paths.clear();
                         out.series_overrides.clear();
                     }
@@ -1931,31 +2151,406 @@ pub fn confirm_modal(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
     let content = col()
         .w_full()
         .px(20.0)
-        .py(20.0)
-        .gap(16.0)
-        .child(text(body).font(k.ty.body).color(k.c.text_muted).wrap())
+        .py(18.0)
+        .child(text(body).font(k.ty.body).color(k.c.text_muted).wrap());
+    let footer = row()
+        .w_full()
+        .justify_end()
+        .gap(8.0)
         .child(
-            row()
-                .w_full()
-                .justify_end()
-                .gap(8.0)
-                .child(
-                    Button::new("Cancel")
-                        .on_press(|st: &mut State| st.confirm_action = None)
-                        .build(k),
-                )
-                .child(confirm_btn),
-        );
+            Button::new(cancel_label)
+                .on_press(|st: &mut State| st.confirm_action = None)
+                .build(k),
+        )
+        .child(confirm_btn);
 
+    let vw = f32::from_bits(s.last_viewport_width.load(std::sync::atomic::Ordering::Relaxed)).max(320.0);
     Dialog::new("confirm-dialog", title)
         .open(true)
-        .width(420.0)
-        .height(190.0)
+        .width(modal_width(vw, 420.0))
+        .fit()
         .on_close(|st: &mut State| st.confirm_action = None)
-        .child(apply_surface_material(
-            apply_frost(content, k),
-            k,
-            SystemMaterial::Popover,
-        ))
+        .child(apply_frost(content, k))
+        .footer(footer)
         .build(k, overlays);
+}
+
+/// Spacious floating glass AniList matching window modeled directly on `settings_modal`:
+/// dim backdrop outside, frosted glass surface (`apply_surface_material` + `apply_frost`) on
+/// the window itself, and rich manga poster cards returned live from AniList GraphQL.
+pub fn link_tracker_modal(
+    s: &State,
+    out: Option<&WorkerOut>,
+    viewport: [f32; 2],
+    kits: &CachedKits,
+    overlays: &mut Vec<El>,
+) {
+    let Some(series_name) = s.link_dialog_series.clone() else {
+        return;
+    };
+    let k: &rune_kit::Kit = &kits.main;
+    let dlg_w = (viewport[0] - 32.0).clamp(280.0, 920.0);
+    let dlg_h = (viewport[1] - 40.0).clamp(320.0, 680.0);
+    let narrow_dlg = dlg_w < 580.0;
+    let existing_id = s
+        .tracker_bindings
+        .get(&series_name.to_ascii_lowercase())
+        .map(|b| b.media_id);
+
+    let close_btn = ghost_icon_button(&icons::CLOSE)
+        .help("Close")
+        .shortcut("Esc")
+        .on_press(|st: &mut State| st.link_dialog_series = None)
+        .build(k);
+
+    let header = row()
+        .w_full()
+        .px(22.0)
+        .py(16.0)
+        .gap(10.0)
+        .center_y()
+        .child(icon(&icons::STAR, 18.0).color(k.c.text_accent))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(format!("Track \"{series_name}\" on AniList"))
+                        .font(k.ty.body_medium)
+                        .color(k.c.text_base)
+                        .wrap(),
+                )
+                .child(
+                    text("Pick the matching manga so finished volumes or chapters sync automatically")
+                        .font(k.ty.caption())
+                        .color(k.c.text_muted)
+                        .wrap(),
+                ),
+        )
+        .child(close_btn);
+
+    let unit_seg = SegmentedControl::new(&SyncUnit::LABELS, Some(s.link_unit.index()))
+        .fit()
+        .label("Track Progress By")
+        .on_pick(|st: &mut State, idx, _| st.link_unit = SyncUnit::from_index(idx))
+        .build(k);
+
+    let search_input = TextInput::new(&s.link_search_edit)
+        .leading_icon(&icons::SEARCH)
+        .placeholder("Search manga title or AniList ID…")
+        .on_edit(|st: &mut State| &mut st.link_search_edit)
+        .build(k);
+
+    let search_btn = Button::new("Search")
+        .icon(&icons::SEARCH)
+        .skin(ButtonSkin::for_variant(k, ButtonVariant::Submit))
+        .on_press(|st: &mut State| {
+            let query = st.link_search_edit.text.trim().to_owned();
+            if query.is_empty() {
+                return;
+            }
+            if let Ok(mut guard) = st.out.lock() {
+                guard.tracker_search_busy = true;
+                guard.tracker_search_results.clear();
+                guard.tracker_search_covers.clear();
+                guard.tracker_status = None;
+            }
+            if let Some(tx) = &st.tracker_tx {
+                let _ = tx.send(TrackerCmd::Search {
+                    provider: st.link_provider,
+                    query,
+                });
+            }
+        })
+        .build(k);
+
+    let controls_bar = row()
+        .w_full()
+        .px(22.0)
+        .pb(14.0)
+        .gap(10.0)
+        .center_y()
+        .flex_wrap()
+        .child(el().grow(1.0).min_w(200.0).child(search_input))
+        .child(search_btn)
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text("Track by")
+                        .font(k.ty.caption())
+                        .color(k.c.text_muted),
+                )
+                .child(unit_seg),
+        );
+
+    let results = out.map(|o| o.tracker_search_results.as_slice()).unwrap_or(&[]);
+    let busy = out.is_some_and(|o| o.tracker_search_busy);
+    let status = out.and_then(|o| o.tracker_status.as_deref());
+
+    let mut list_col = col().w_full().min_w(0.0).px(22.0).py(6.0);
+    if busy {
+        list_col = list_col.child(
+            row()
+                .w_full()
+                .py(28.0)
+                .gap(10.0)
+                .center()
+                .child(Spinner::new().size(18.0).essential(true).build(k))
+                .child(
+                    text("Searching AniList…")
+                        .font(k.ty.body)
+                        .color(k.c.text_muted),
+                ),
+        );
+    } else if results.is_empty() {
+        list_col = list_col.child(
+            col()
+                .w_full()
+                .py(36.0)
+                .gap(8.0)
+                .center()
+                .child(icon(&icons::SEARCH, 26.0).color(k.c.icon_faint))
+                .child(
+                    text("Search for a manga title or enter an AniList ID")
+                        .font(k.ty.body)
+                        .color(k.c.text_muted)
+                        .wrap(),
+                ),
+        );
+    } else {
+        for (i, media) in results.iter().enumerate() {
+            let m = media.clone();
+            let s_name = series_name.clone();
+            let unit = s.link_unit;
+            let is_current = existing_id == Some(media.media_id);
+            let cover_img = out.and_then(|o| o.tracker_search_covers.get(&media.media_id));
+            let (pw, ph) = if narrow_dlg {
+                (56.0, 80.0)
+            } else {
+                (68.0, 96.0)
+            };
+
+            let poster = el()
+                .size(pw, ph)
+                .shrink()
+                .radius(k.radius.md)
+                .continuous_corners()
+                .clip_rounded(k.radius.md)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_muted)
+                .child(match cover_img {
+                    Some(img) => ruka_ui::image_pipeline::cover_el(img),
+                    None => el()
+                        .w_full()
+                        .h_full()
+                        .center()
+                        .child(icon(&icons::LIBRARY, 18.0).color(k.c.icon_faint)),
+                });
+
+            let mut badges = row().w_full().min_w(0.0).gap(5.0).flex_wrap();
+            if is_current {
+                badges = badges.child(Badge::new("Currently Linked").build(k));
+            }
+            if let Some(st_label) = media.status.as_deref() {
+                badges = badges.child(Badge::new(st_label).build(k));
+            }
+            if let Some(fmt) = media.format.as_deref() {
+                badges = badges.child(Badge::new(fmt).build(k));
+            }
+            if let Some(year) = media.year {
+                badges = badges.child(Badge::new(format!("{year}")).build(k));
+            }
+            if let Some(score) = media.average_score {
+                badges = badges.child(Badge::new(format!("{score}%")).build(k));
+            }
+            let vols = media.total_volumes.map_or("?".to_owned(), |v| v.to_string());
+            let chs = media.total_chapters.map_or("?".to_owned(), |c| c.to_string());
+            badges = badges.child(Badge::new(format!("{vols} vols · {chs} ch")).build(k));
+            for genre in media.genres.iter().take(3) {
+                badges = badges.child(Badge::new(genre).build(k));
+            }
+
+            let action_btn = Button::new(if is_current { "Update Link" } else { "Track" })
+                .icon(&icons::CHECK)
+                .skin(ButtonSkin::for_variant(k, ButtonVariant::Submit))
+                .on_press(move |st: &mut State| {
+                    st.bind_series_tracker(&s_name, m.clone(), unit);
+                })
+                .build(k);
+
+            // Flat divider-separated rows directly on the glass window (no card-on-a-card
+            // borders) with full vertical reflow below 580px so tags never overflow or clip.
+            let item_row = if narrow_dlg {
+                col()
+                    .w_full()
+                    .min_w(0.0)
+                    .py(12.0)
+                    .gap(10.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(12.0)
+                            .center_y()
+                            .child(poster)
+                            .child(
+                                col()
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .gap(4.0)
+                                    .child(
+                                        text(&media.title)
+                                            .font(k.ty.body_medium)
+                                            .color(k.c.text_base)
+                                            .wrap(),
+                                    )
+                                    .child(
+                                        text(format!("AniList #{}", media.media_id))
+                                            .font(k.ty.caption())
+                                            .color(k.c.text_muted),
+                                    ),
+                            ),
+                    )
+                    .child(badges)
+                    .child(row().w_full().justify_end().child(action_btn))
+            } else {
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .py(14.0)
+                    .gap(14.0)
+                    .center_y()
+                    .child(poster)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(6.0)
+                            .child(
+                                text(&media.title)
+                                    .font(k.ty.body_medium)
+                                    .color(k.c.text_base)
+                                    .wrap(),
+                            )
+                            .child(badges)
+                            .child(
+                                text(format!("AniList #{}", media.media_id))
+                                    .font(k.ty.caption())
+                                    .color(k.c.text_muted),
+                            ),
+                    )
+                    .child(action_btn)
+            };
+
+            if i > 0 {
+                list_col = list_col.child(el().w_full().h(1.0).fill(k.c.border_muted));
+            }
+            list_col = list_col.child(item_row);
+        }
+    }
+    if let Some(msg) = status {
+        list_col = list_col.child(Callout::info().description(msg).build(k));
+    }
+
+    let inner = col()
+        .w_full()
+        .h_full()
+        .fill(k.c.bg_deep)
+        .child(header)
+        .child(controls_bar)
+        .child(el().w_full().h(1.0).fill(k.c.border_muted))
+        .child(
+            el().w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .cursor(if out.is_some_and(|o| o.tracker_search_busy) {
+                    rune::Cursor::Progress
+                } else {
+                    rune::Cursor::Default
+                })
+                .child(scroll_view(ScrollSpec::default(), list_col, k)),
+        );
+
+    let clipped_shell = apply_surface_material(
+        apply_frost(
+            el().w_full()
+                .h_full()
+                .radius(k.radius.lg)
+                .continuous_corners()
+                .clip_rounded(k.radius.lg)
+                .border(1.0, k.c.border_base)
+                .child(inner),
+            k,
+        ),
+        k,
+        SystemMaterial::Popover,
+    );
+
+    // Match `settings_modal`: dim backdrop outside via the transparent-wrapper Dialog kit,
+    // and frosted glass strictly on the floating window itself.
+    Dialog::new("link-tracker-dialog", format!("Link \"{series_name}\""))
+        .open(true)
+        .modal(true)
+        .header(false)
+        .body_padded(false)
+        .body_scrollable(false)
+        .click_outside(true)
+        .width(dlg_w)
+        .height(dlg_h)
+        .on_close(|st: &mut State| st.link_dialog_series = None)
+        .child(clipped_shell)
+        .build(&kits.dialog, overlays);
+}
+
+/// Full-screen frosted App Lock surface hiding library and reader contents until unlocked.
+pub fn lock_screen_overlay(s: &State, k: &rune_kit::Kit) -> El {
+    let input = TextInput::new(&s.lock_input)
+        .placeholder("Enter passcode")
+        .width(Some(240.0))
+        .on_edit(|st: &mut State| &mut st.lock_input)
+        .build(k);
+    let unlock_btn = Button::new("Unlock")
+        .skin(ButtonSkin::for_variant(k, ButtonVariant::Submit))
+        .on_press(|st: &mut State| {
+            st.attempt_unlock();
+        })
+        .build(k);
+
+    let mut card = col()
+        .key("app-lock-card")
+        .w_full()
+        .max_w(360.0)
+        .mx(16.0)
+        .px(28.0)
+        .py(28.0)
+        .gap(14.0)
+        .items_center()
+        .radius(k.radius.xl)
+        .continuous_corners()
+        .clip_rounded(k.radius.xl)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .child(icon(&rune_kit::glyphs::LOCK, 28.0).color(k.c.text_accent))
+        .child(
+            text("Ruka is Locked")
+                .font(k.ty.body_medium)
+                .color(k.c.text_base),
+        )
+        .child(input)
+        .child(unlock_btn);
+    if let Some(err) = s.lock_error.as_deref() {
+        card = card.child(Callout::danger().description(err).build(k));
+    }
+
+    let root = col()
+        .key("app-lock-screen")
+        .w_full()
+        .h_full()
+        .fill(k.c.bg_deep)
+        .center()
+        .child(k.elevate(apply_frost(card, k), &k.elevation.overlay));
+    apply_surface_material(root, k, SystemMaterial::Sidebar)
 }

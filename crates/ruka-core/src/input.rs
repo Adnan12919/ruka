@@ -115,25 +115,25 @@ pub const KEYBINDINGS: &[KeybindingEntry] = &[
         action: Action::FitPage,
         label: "Fit Page",
         standard_hint: "1",
-        vim_hint: "1",
+        vim_hint: "z1",
     },
     KeybindingEntry {
         action: Action::FitWidth,
         label: "Fit Width",
         standard_hint: "2",
-        vim_hint: "2",
+        vim_hint: "z2",
     },
     KeybindingEntry {
         action: Action::FitOriginal,
         label: "Original Size",
         standard_hint: "3",
-        vim_hint: "3",
+        vim_hint: "z3",
     },
     KeybindingEntry {
         action: Action::FitHeight,
         label: "Fit Height",
         standard_hint: "4",
-        vim_hint: "4",
+        vim_hint: "z4",
     },
     KeybindingEntry {
         action: Action::CycleFit,
@@ -229,7 +229,7 @@ pub const KEYBINDINGS: &[KeybindingEntry] = &[
         action: Action::ToggleBookmarksDrawer,
         label: "Bookmarks Drawer",
         standard_hint: "Cmd/Ctrl+B",
-        vim_hint: "'b",
+        vim_hint: "zb / Cmd/Ctrl+B",
     },
     KeybindingEntry {
         action: Action::ToggleIncognito,
@@ -325,6 +325,7 @@ pub fn resolve_key(
             KeyPress::Text("-") => Some(Action::ZoomOut),
             KeyPress::Text("0") => Some(Action::ZoomReset),
             KeyPress::Text(t) if t.eq_ignore_ascii_case("d") => Some(Action::ToggleDoubleSpread),
+            KeyPress::Text(t) if t.eq_ignore_ascii_case("s") => Some(Action::CycleSpreadOverride),
             KeyPress::Text(t) if t.eq_ignore_ascii_case("f") => Some(Action::ToggleFullscreen),
             KeyPress::Text(t) if t.eq_ignore_ascii_case("b") => Some(Action::ToggleBookmark),
             KeyPress::Text("[") => Some(Action::PrevVolume),
@@ -358,10 +359,6 @@ pub fn resolve_key(
             KeyPress::Text("[") => Some(Action::PrevVolume),
             KeyPress::Text("]") => Some(Action::NextVolume),
             KeyPress::Text("/") => Some(Action::FocusSearch),
-            KeyPress::Text("1") => Some(Action::FitPage),
-            KeyPress::Text("2") => Some(Action::FitWidth),
-            KeyPress::Text("3") => Some(Action::FitOriginal),
-            KeyPress::Text("4") => Some(Action::FitHeight),
             KeyPress::Text("+" | "=") => Some(Action::ZoomIn),
             KeyPress::Text("-") => Some(Action::ZoomOut),
             KeyPress::Text("0") => Some(Action::ZoomReset),
@@ -389,7 +386,7 @@ pub fn parse_ex_command(raw: &str) -> Option<ExCommand> {
         return None;
     }
     if let Ok(page_1based) = cmd.parse::<usize>() {
-        return Some(ExCommand::Page(page_1based.saturating_sub(1)));
+        return (page_1based > 0).then(|| ExCommand::Page(page_1based - 1));
     }
     match cmd.to_ascii_lowercase().as_str() {
         "double" | "spread" => Some(ExCommand::Double),
@@ -522,6 +519,11 @@ mod tests {
         assert_eq!(parse_ex_command("single"), Some(ExCommand::Single));
         assert_eq!(parse_ex_command(":layout"), Some(ExCommand::Layout));
         assert_eq!(parse_ex_command(":15"), Some(ExCommand::Page(14)));
+        assert_eq!(parse_ex_command(":0"), None);
         assert_eq!(parse_ex_command(":unknown"), None);
+        assert_eq!(
+            resolve_key(InputMode::Standard, &mut false, KeyPress::Text("s"), false),
+            Some(Action::CycleSpreadOverride)
+        );
     }
 }

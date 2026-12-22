@@ -244,9 +244,8 @@ pub fn smart_spread_pair(
         None
     };
     match direction {
-        ReadingDirection::RightToLeft => (partner, Some(current)),
-        ReadingDirection::LeftToRight => (Some(current), partner),
-        ReadingDirection::VerticalScroll => (Some(current), None),
+        ReadingDirection::RightToLeft if partner.is_some() => (partner, Some(current)),
+        _ => (Some(current), partner),
     }
 }
 
@@ -434,7 +433,7 @@ mod tests {
         );
         assert_eq!(
             spread_pair(9, 10, ReadingDirection::RightToLeft, true),
-            (None, Some(9))
+            (Some(9), None)
         );
         assert_eq!(
             spread_pair(2, 10, ReadingDirection::VerticalScroll, true),
