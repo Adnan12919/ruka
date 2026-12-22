@@ -290,11 +290,18 @@ pub static CLOUD_UPLOAD: Icon = Icon {
     body: r#"<path d="M4.4 11.8h-.6a2.6 2.6 0 0 1-.4-5.1A4.1 4.1 0 0 1 11.2 5a2.9 2.9 0 0 1 1 5.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 13.4V7.8M5.8 9.8 8 7.6l2.2 2.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
-/// Minimal AniList "AL" monogram mark matching Ruka's 16×16 icon grid.
+/// Official full-color AniList SVG logo badge (`#1f2631` square, `#fefefe` "A", `#02a9ff` "L").
 pub static ANILIST: Icon = Icon {
     name: "ruka-anilist",
-    view: 16.0,
-    body: r#"<path d="M5.1 3.2 2.4 12.8h1.9l.55-2.1h2.4l.55 2.1h1.9L7 3.2H5.1Zm.2 5.9.75-2.95.75 2.95H5.3Z" fill="currentColor"/><path d="M10.1 3.2v9.6h3.6v-1.65h-1.8V3.2h-1.8Z" fill="currentColor"/>"#,
+    view: 24.0,
+    body: r##"<rect width="24" height="24" rx="5" fill="#1f2631"/><g transform="translate(2.4 2.4) scale(0.8)"><path fill="#02a9ff" d="M11.793 4.045v15.91c0 .709.39 1.101 1.101 1.101H22.9c.71 0 1.1-.392 1.1-1.101V17.53c0-.71-.39-1.101-1.1-1.101h-6.483V4.045c0-.71-.392-1.102-1.101-1.102h-2.422c-.71 0-1.101.392-1.101 1.102Z"/><path fill="#fefefe" d="M6.361 2.943 0 21.056h4.942l1.077-3.133H11.4l1.052 3.133h4.855L10.946 2.943H6.361Zm2.324 5.948 1.688 5.018H7.144l1.541-5.018Z"/></g>"##,
+};
+
+/// Official full-color AniList app badge (`#1f2631` square, `#fefefe` "A", `#02a9ff` "L").
+pub static ANILIST_BADGE: Icon = Icon {
+    name: "ruka-anilist-badge",
+    view: 24.0,
+    body: r##"<rect width="24" height="24" rx="5" fill="#1f2631"/><g transform="translate(2.4 2.4) scale(0.8)"><path fill="#02a9ff" d="M11.793 4.045v15.91c0 .709.39 1.101 1.101 1.101H22.9c.71 0 1.1-.392 1.1-1.101V17.53c0-.71-.39-1.101-1.1-1.101h-6.483V4.045c0-.71-.392-1.102-1.101-1.102h-2.422c-.71 0-1.101.392-1.101 1.102Z"/><path fill="#fefefe" d="M6.361 2.943 0 21.056h4.942l1.077-3.133H11.4l1.052 3.133h4.855L10.946 2.943H6.361Zm2.324 5.948 1.688 5.018H7.144l1.541-5.018Z"/></g>"##,
 };
 
 /// Stacked cylinder icon for Storage and cache settings.

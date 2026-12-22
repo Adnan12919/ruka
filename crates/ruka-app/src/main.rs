@@ -529,7 +529,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .w_full()
                         .h_full()
                         .center()
-                        .child(icon(&icons::ANILIST, 17.0).color(k.c.icon_base)),
+                        .child(icon(&icons::ANILIST_BADGE, 22.0)),
                 });
             // Tiny AniList badge tucked onto the avatar corner when a profile photo is present.
             let avatar_stack = el()
@@ -540,11 +540,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     el()
                         .pin(None, Some(-2.0), Some(-2.0), None)
                         .size(16.0, 16.0)
-                        .radius(8.0)
-                        .fill(k.c.bg_accent)
-                        .border(1.5, k.c.surface_float)
+                        .radius(4.0)
+                        .clip_rounded(4.0)
+                        .border(1.0, k.c.surface_float)
                         .center()
-                        .child(icon(&icons::ANILIST, 9.0).color(k.c.submit_fg)),
+                        .child(icon(&icons::ANILIST_BADGE, 16.0)),
                 );
 
             let close_btn = ghost_icon_button(&icons::CLOSE)
@@ -740,7 +740,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 .w_full()
                                 .h_full()
                                 .center()
-                                .child(icon(&icons::ANILIST, 13.0).color(k.c.icon_faint)),
+                                .child(icon(&icons::ANILIST_BADGE, 18.0)),
                         });
                     row()
                         .w_full()
@@ -813,6 +813,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .selected(library_active && s.selected_series.is_none() && s.library_filter == target_filter)
                 .on_select(move |app: &mut State, _tx| {
                     app.selected_series = None;
+                    app.clear_selection();
                     app.library_filter = target_filter;
                     app.shell.select(NavSection::Library);
                     app.query_cache.borrow_mut().series_lib_version = u64::MAX;
@@ -828,6 +829,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .icon(&icons::CLOCK)
             .selected(s.shell.active == NavSection::ContinueReading)
             .on_select(|app: &mut State, _tx| {
+                app.clear_selection();
                 app.shell.select(NavSection::ContinueReading);
             });
         if reading_books > 0 {
@@ -887,6 +889,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             && s.anilist_status_filter == Some(status),
                     )
                     .on_select(move |app: &mut State, _tx| {
+                        app.clear_selection();
                         app.anilist_tab = crate::state::AniListHubTab::MyList;
                         app.anilist_media_kind = ruka_core::tracker::AniListMediaKind::Manga;
                         app.anilist_status_filter = Some(status);
@@ -909,6 +912,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 && s.anilist_status_filter.is_none(),
                         )
                         .on_select(|app: &mut State, _tx| {
+                            app.clear_selection();
                             app.anilist_tab = crate::state::AniListHubTab::MyList;
                             app.anilist_status_filter = None;
                             app.anilist_selected_item = None;
@@ -940,6 +944,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .icon(&icons::SEARCH)
                         .selected(anilist_active && s.anilist_tab == crate::state::AniListHubTab::Discover)
                         .on_select(|app: &mut State, _tx| {
+                            app.clear_selection();
                             app.anilist_tab = crate::state::AniListHubTab::Discover;
                             app.anilist_selected_item = None;
                             app.shell.select(NavSection::AniList);

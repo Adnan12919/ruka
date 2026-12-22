@@ -767,7 +767,7 @@ fn settings_pane_content(
                     "Sign in through your browser to authorize Ruka."
                 };
                 pref_row_icon(
-                    Some(&icons::ANILIST),
+                    Some(&icons::ANILIST_BADGE),
                     provider.label(),
                     Some(subtitle),
                     row().gap(8.0).center_y().child(badge).child(action_btn),
@@ -793,7 +793,7 @@ fn settings_pane_content(
                             .w_full()
                             .h_full()
                             .center()
-                            .child(icon(&icons::ANILIST, 14.0).color(k.c.icon_faint)),
+                            .child(icon(&icons::ANILIST_BADGE, 20.0)),
                     });
                 let profile_row = row()
                     .w_full()
@@ -1286,6 +1286,54 @@ fn settings_pane_content(
             }
             lib_col
         }
+        SettingsTab::Updates => {
+            col()
+                .w_full()
+                .gap(16.0)
+                .child(pref_group(
+                    "Current Version",
+                    vec![pref_row_icon(
+                        Some(&icons::INFO),
+                        "Ruka",
+                        Some("Installed version."),
+                        Badge::new(format!("v{}", env!("CARGO_PKG_VERSION"))).build(k),
+                        k,
+                    )],
+                    k,
+                ))
+                .child(pref_group(
+                    "Software Updates",
+                    vec![
+                        pref_row_icon(
+                            Some(&icons::REFRESH),
+                            "Check for Updates",
+                            Some("Checks the latest release on GitHub."),
+                            Button::new("Check")
+                                .icon(&icons::REFRESH)
+                                .on_press(|st: &mut State| {
+                                    st.show_toast("Automatic GitHub update checks are coming soon.");
+                                })
+                                .build(k),
+                            k,
+                        ),
+                        pref_row_icon(
+                            Some(&icons::EXTERNAL_LINK),
+                            "GitHub Releases",
+                            Some("View release notes and download updates manually."),
+                            Button::new("Open")
+                                .icon(&icons::EXTERNAL_LINK)
+                                .on_press(|_: &mut State, tx: &mut Tx| {
+                                    let _ = tx.open_url_redacted(
+                                        "https://github.com/sabisho/ruka/releases",
+                                    );
+                                })
+                                .build(k),
+                            k,
+                        ),
+                    ],
+                    k,
+                ))
+        }
         SettingsTab::About => {
             let state_path = default_state_path();
             let themes_path = themes_toml_path();
@@ -1461,7 +1509,7 @@ pub fn settings_modal(
                 .build(ks),
         );
 
-    let account_section = RukaSidebarSection::new("Account & Input")
+    let privacy_sync_section = RukaSidebarSection::new("Privacy & Sync")
         .row(
             ruka_sidebar_row(SettingsTab::Trackers.label(), ks)
                 .icon(SettingsTab::Trackers.icon())
@@ -1475,12 +1523,21 @@ pub fn settings_modal(
                 .selected(s.settings_tab == SettingsTab::Privacy)
                 .on_select(|st: &mut State, _| st.settings_tab = SettingsTab::Privacy)
                 .build(ks),
-        )
+        );
+
+    let system_section = RukaSidebarSection::new("System")
         .row(
             ruka_sidebar_row(SettingsTab::Shortcuts.label(), ks)
                 .icon(SettingsTab::Shortcuts.icon())
                 .selected(s.settings_tab == SettingsTab::Shortcuts)
                 .on_select(|st: &mut State, _| st.settings_tab = SettingsTab::Shortcuts)
+                .build(ks),
+        )
+        .row(
+            ruka_sidebar_row(SettingsTab::Updates.label(), ks)
+                .icon(SettingsTab::Updates.icon())
+                .selected(s.settings_tab == SettingsTab::Updates)
+                .on_select(|st: &mut State, _| st.settings_tab = SettingsTab::Updates)
                 .build(ks),
         )
         .row(
@@ -1491,7 +1548,12 @@ pub fn settings_modal(
                 .build(ks),
         );
 
-    let sidebar_el = build_sidebar_pane(vec![general_section, account_section], vec![], None, ks);
+    let sidebar_el = build_sidebar_pane(
+        vec![general_section, privacy_sync_section, system_section],
+        vec![],
+        None,
+        ks,
+    );
 
     let close_btn = ghost_icon_button(&icons::CLOSE)
         .help("Close Preferences")
@@ -2225,7 +2287,7 @@ pub fn link_tracker_modal(
         .py(16.0)
         .gap(10.0)
         .center_y()
-        .child(icon(&icons::ANILIST, 18.0).color(k.c.text_accent))
+        .child(icon(&icons::ANILIST_BADGE, 22.0))
         .child(
             col()
                 .grow(1.0)

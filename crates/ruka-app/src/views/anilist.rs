@@ -645,7 +645,7 @@ pub fn anilist_hub_view(
             .center()
             .gap(14.0)
             .px(24.0)
-            .child(icon(&icons::ANILIST, 40.0).color(k.c.text_accent))
+            .child(icon(&icons::ANILIST_BADGE, 44.0))
             .child(
                 text("Connect AniList")
                     .font(scaled_text_style(k.ty.body_medium, 20.0, 26.0, k))
@@ -956,7 +956,7 @@ pub fn anilist_hub_view(
             .center()
             .gap(10.0)
             .py(32.0)
-            .child(icon(&icons::ANILIST, 32.0).color(k.c.icon_faint))
+            .child(icon(&icons::ANILIST_BADGE, 36.0))
             .child(text(empty_msg).font(k.ty.body).color(k.c.text_muted));
         if has_query {
             let is_discover = s.anilist_tab == AniListHubTab::Discover;

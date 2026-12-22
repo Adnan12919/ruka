@@ -1,6 +1,8 @@
-{ pkgs, lib, ... }:
-
-let
+{
+  pkgs,
+  lib,
+  ...
+}: let
   runtimeLibs = with pkgs; [
     wayland
     libxkbcommon
@@ -13,14 +15,18 @@ let
     xorg.libXi
     xorg.libXrandr
   ];
-in
-{
-  languages.rust.enable = true;
+in {
+  languages = {
+    rust.enable = true;
+    python.enable = true;
+  };
 
-  packages = with pkgs; [
-    pkg-config
-    git
-  ] ++ runtimeLibs;
+  packages = with pkgs;
+    [
+      pkg-config
+      git
+    ]
+    ++ runtimeLibs;
 
   env.LD_LIBRARY_PATH = lib.makeLibraryPath runtimeLibs;
 }

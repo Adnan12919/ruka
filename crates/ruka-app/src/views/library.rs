@@ -11,13 +11,13 @@ use ruka_core::library::{LibraryFilter, SeriesGroup, SortBy, canonical_series_ke
 use ruka_core::persistence::now_epoch_secs;
 use ruka_ui::icons;
 use ruka_ui::primitives::{
-    HeroFact, MediaCardProps, SeriesHeroData, StackKey, add_folder_dialog_options, apply_frost,
+    HeroFact, MediaCardProps, SeriesHeroData, StackKey, add_folder_dialog_options,
     frosted_button_skin, ghost_icon_button, hero_button_size, import_cbz_dialog_options,
-    media_card, ruka_scrollbar_style, scroll_view, series_hero_card,
+    media_card, scroll_view, series_hero_card,
 };
 use rune::{Drag, El, GrowthSpec, Phase, PointerPress, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::{
-    Badge, Button, ButtonSkin, ButtonVariant, MenuItem, ScrollBar, Spinner, TextInput, context_menu,
+    Badge, Button, ButtonSkin, ButtonVariant, MenuItem, Spinner, TextInput, context_menu,
 };
 
 use crate::state::{ConfirmAction, MarqueeScope, MarqueeState, State, WorkerOut};
@@ -478,6 +478,92 @@ fn series_group_menu(
     .build(k, overlays)
 }
 
+fn selection_pill(label: String, k: &rune_kit::Kit) -> El {
+    row()
+        .gap(6.0)
+        .center_y()
+        .child(
+            ghost_icon_button(&icons::CLOSE)
+                .help("Clear Selection")
+                .on_press(|st: &mut State| st.clear_selection())
+                .build(k),
+        )
+        .child(Badge::new(label).build(k))
+}
+
+fn volume_batch_actions(
+    all_selected: bool,
+    visible_paths: Rc<[PathBuf]>,
+    k: &rune_kit::Kit,
+) -> El {
+    let toggle_label = if all_selected {
+        "Deselect All"
+    } else {
+        "Select All"
+    };
+    row()
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            Button::new(toggle_label)
+                .icon(if all_selected {
+                    &icons::CLOSE
+                } else {
+                    &icons::CIRCLE_CHECK
+                })
+                .control_size(rune_kit::ControlSize::Small)
+                .skin(frosted_button_skin(k))
+                .on_press(move |st: &mut State| {
+                    if all_selected {
+                        st.clear_selection();
+                    } else {
+                        for p in visible_paths.iter() {
+                            st.selected_paths.insert(p.clone());
+                        }
+                    }
+                })
+                .build(k),
+        )
+        .child(
+            Button::new("Set Series")
+                .icon(&icons::GROUP_STACK)
+                .control_size(rune_kit::ControlSize::Small)
+                .skin(frosted_button_skin(k))
+                .on_press(|st: &mut State| {
+                    let paths: Vec<PathBuf> = st.selected_paths.iter().cloned().collect();
+                    if !paths.is_empty() {
+                        st.open_series_dialog(paths);
+                    }
+                })
+                .build(k),
+        )
+        .child(
+            ghost_icon_button(&icons::CHECK)
+                .help("Mark Selected Read")
+                .on_press(|st: &mut State| st.batch_mark_read(true))
+                .build(k),
+        )
+        .child(
+            ghost_icon_button(&icons::CIRCLE)
+                .help("Mark Selected Unread")
+                .on_press(|st: &mut State| st.batch_mark_read(false))
+                .build(k),
+        )
+        .child(
+            ghost_icon_button(&icons::TRASH)
+                .variant(rune_kit::IconButtonVariant::GhostDanger)
+                .help("Remove Selected…")
+                .on_press(|st: &mut State| {
+                    let paths: Vec<PathBuf> = st.selected_paths.iter().cloned().collect();
+                    if !paths.is_empty() {
+                        st.confirm_action = Some(ConfirmAction::RemoveBooks(paths));
+                    }
+                })
+                .build(k),
+        )
+}
+
 pub fn library_view(
     s: &State,
     out: Option<&WorkerOut>,
@@ -521,6 +607,7 @@ pub fn library_view(
         .pressed(filter_active)
         .help(format!("Filter: {}", s.library_filter.label()))
         .on_press(|st: &mut State| {
+            st.clear_selection();
             st.library_filter = st.library_filter.next();
             st.show_toast(format!("Filter: {}", st.library_filter.label()));
             st.schedule_save();
@@ -592,15 +679,21 @@ pub fn library_view(
         })
         .build(k);
 
+    let selecting_series = s.selected_series.is_none() && !s.selected_series_keys.is_empty();
     let total_count = out.map_or(0, |o| o.library.len());
     let lib_empty = total_count == 0;
     let importing = out.map_or(0, |o| o.import_in_flight);
-    let mut left_slot = row()
-        .gap(8.0)
-        .center_y()
-        .min_w(0.0)
-        .child(Badge::new(format!("{total_count} items")).build(k));
-    if importing > 0 {
+    let mut left_slot = if selecting_series {
+        let count = s.selected_series_keys.len();
+        selection_pill(format!("{count} selected"), k)
+    } else {
+        row()
+            .gap(8.0)
+            .center_y()
+            .min_w(0.0)
+            .child(Badge::new(format!("{total_count} items")).build(k))
+    };
+    if !selecting_series && importing > 0 {
         left_slot = left_slot
             .child(Spinner::new().size(14.0).essential(true).build(k))
             .child(
@@ -610,7 +703,98 @@ pub fn library_view(
             );
     }
 
-    let controls = if lib_empty {
+    let controls = if selecting_series {
+        let visible_series_keys: Rc<[String]> = s
+            .query_cache
+            .borrow()
+            .series_groups
+            .iter()
+            .map(|g| canonical_series_key(&g.name))
+            .collect();
+        let all_selected = !visible_series_keys.is_empty()
+            && visible_series_keys
+                .iter()
+                .all(|key| s.selected_series_keys.contains(key));
+        let toggle_label = if all_selected {
+            "Deselect All"
+        } else {
+            "Select All"
+        };
+        row()
+            .gap(6.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                Button::new(toggle_label)
+                    .icon(if all_selected {
+                        &icons::CLOSE
+                    } else {
+                        &icons::CIRCLE_CHECK
+                    })
+                    .control_size(rune_kit::ControlSize::Small)
+                    .skin(frosted_button_skin(k))
+                    .on_press(move |st: &mut State| {
+                        if all_selected {
+                            st.clear_selection();
+                        } else {
+                            for key in visible_series_keys.iter() {
+                                st.selected_series_keys.insert(key.clone());
+                            }
+                        }
+                    })
+                    .build(k),
+            )
+            .child(
+                Button::new("Set Series")
+                    .icon(&icons::GROUP_STACK)
+                    .control_size(rune_kit::ControlSize::Small)
+                    .skin(frosted_button_skin(k))
+                    .on_press(|st: &mut State| {
+                        let paths = collect_selected_series_paths(st);
+                        if !paths.is_empty() {
+                            st.open_series_dialog(paths);
+                            st.clear_selection();
+                        }
+                    })
+                    .build(k),
+            )
+            .child(
+                ghost_icon_button(&icons::CHECK)
+                    .help("Mark Selected Read")
+                    .on_press(|st: &mut State| {
+                        let paths = collect_selected_series_paths(st);
+                        for p in &paths {
+                            st.mark_read(p, true);
+                        }
+                        st.clear_selection();
+                    })
+                    .build(k),
+            )
+            .child(
+                ghost_icon_button(&icons::CIRCLE)
+                    .help("Mark Selected Unread")
+                    .on_press(|st: &mut State| {
+                        let paths = collect_selected_series_paths(st);
+                        for p in &paths {
+                            st.mark_read(p, false);
+                        }
+                        st.clear_selection();
+                    })
+                    .build(k),
+            )
+            .child(
+                ghost_icon_button(&icons::TRASH)
+                    .variant(rune_kit::IconButtonVariant::GhostDanger)
+                    .help("Remove Selected Series…")
+                    .on_press(|st: &mut State| {
+                        let paths = collect_selected_series_paths(st);
+                        if !paths.is_empty() {
+                            st.confirm_action = Some(ConfirmAction::RemoveBooks(paths));
+                        }
+                    })
+                    .build(k),
+            )
+    } else if lib_empty {
         row()
             .gap(4.0)
             .center_y()
@@ -764,93 +948,6 @@ pub fn library_view(
         )
     };
     if group_count > 0 {
-        let batch_bar = if s.selected_series_keys.is_empty() {
-            None
-        } else {
-            let count = s.selected_series_keys.len();
-            let sel_label = if count == 1 {
-                "1 series selected".to_owned()
-            } else {
-                format!("{count} series selected")
-            };
-            Some(
-                col().w_full().child(
-                    apply_frost(
-                        row()
-                            .w_full()
-                            .px(20.0)
-                            .py(8.0)
-                            .gap(8.0)
-                            .center_y()
-                            .flex_wrap()
-                            .fill(k.c.surface_float),
-                        k,
-                    )
-                    .child(
-                        text(sel_label)
-                            .font(k.ty.ui_medium)
-                            .color(k.c.text_base),
-                    )
-                    .child(
-                        Button::new("Group Series…")
-                            .icon(&icons::GROUP_STACK)
-                            .variant(ButtonVariant::Submit)
-                            .on_press(|st: &mut State| {
-                                let paths = collect_selected_series_paths(st);
-                                if !paths.is_empty() {
-                                    st.open_series_dialog(paths);
-                                    st.selected_series_keys.clear();
-                                }
-                            })
-                            .build(k),
-                    )
-                    .child(
-                        ghost_icon_button(&icons::CHECK)
-                            .help("Mark Selected Read")
-                            .on_press(|st: &mut State| {
-                                let paths = collect_selected_series_paths(st);
-                                for p in &paths {
-                                    st.mark_read(p, true);
-                                }
-                                st.selected_series_keys.clear();
-                            })
-                            .build(k),
-                    )
-                    .child(
-                        ghost_icon_button(&icons::CIRCLE)
-                            .help("Mark Selected Unread")
-                            .on_press(|st: &mut State| {
-                                let paths = collect_selected_series_paths(st);
-                                for p in &paths {
-                                    st.mark_read(p, false);
-                                }
-                                st.selected_series_keys.clear();
-                            })
-                            .build(k),
-                    )
-                    .child(
-                        ghost_icon_button(&icons::TRASH)
-                            .variant(rune_kit::IconButtonVariant::GhostDanger)
-                            .help("Remove Selected Series…")
-                            .on_press(|st: &mut State| {
-                                let paths = collect_selected_series_paths(st);
-                                if !paths.is_empty() {
-                                    st.confirm_action = Some(ConfirmAction::RemoveBooks(paths));
-                                }
-                            })
-                            .build(k),
-                    )
-                    .child(el().grow(1.0))
-                    .child(
-                        ghost_icon_button(&icons::CLOSE)
-                            .help("Clear Selection")
-                            .on_press(|st: &mut State| st.selected_series_keys.clear())
-                            .build(k),
-                    ),
-                ).child(el().w_full().h(1.0).fill(k.c.border_muted)),
-            )
-        };
-
         let (cols, grid_w) = grid_metrics(pane_w, card_cell.0);
         let k_series = Rc::clone(k_rc);
         let grid = virtual_card_grid(
@@ -1020,11 +1117,11 @@ pub fn library_view(
             grid_surface = grid_surface.child(rect_el);
         }
 
-        let mut root = col().w_full().h_full().child(header);
-        if let Some(bar) = batch_bar {
-            root = root.child(bar);
-        }
-        return root.child(scroll_view(ScrollSpec::default(), grid_surface, k));
+        return col()
+            .w_full()
+            .h_full()
+            .child(header)
+            .child(scroll_view(ScrollSpec::default(), grid_surface, k));
     }
 
     let import_cta = Button::new("Import CBZ Files")
@@ -1133,35 +1230,68 @@ pub fn series_details_view(
 
     let back_btn = ghost_icon_button(&icons::CHEVRON_LEFT)
         .help("Back to Library")
-        .on_press(|st: &mut State| st.selected_series = None)
+        .on_press(|st: &mut State| {
+            st.clear_selection();
+            st.selected_series = None;
+        })
         .build(k);
 
     let binding = s.lookup_tracker_binding(series_name);
-    let mut header_row = row()
-        .w_full()
-        .px(20.0)
-        .py(6.0)
-        .gap(12.0)
-        .center_y()
-        .child(back_btn)
-        .child(el().grow(1.0).min_w(0.0));
-    if let Some(b) = binding {
-        let fetched_at = out
-            .tracker_details_fetched_at
-            .get(&b.media_id)
-            .copied()
-            .unwrap_or(0);
-        let age = format_cache_age(fetched_at, now_epoch_secs());
-        let media_id = b.media_id;
-        let refreshing = out.tracker_details_in_flight.contains(&media_id);
-        header_row = header_row.child(
-            ghost_icon_button(&icons::REFRESH)
-                .help(format!("Refresh from AniList (cached {age})"))
-                .disabled(refreshing)
-                .on_press(move |st: &mut State| st.force_refresh_series_details(media_id))
-                .build(k),
-        );
-    }
+    let visible_vol_paths: Rc<[PathBuf]> = group
+        .as_ref()
+        .map(|g| {
+            g.entry_indices
+                .iter()
+                .filter_map(|&i| out.library.get(i).map(|e| e.path.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let header_row = if !s.selected_paths.is_empty() {
+        let all_selected = !visible_vol_paths.is_empty()
+            && visible_vol_paths
+                .iter()
+                .all(|p| s.selected_paths.contains(p));
+        row()
+            .w_full()
+            .px(20.0)
+            .py(6.0)
+            .gap(12.0)
+            .center_y()
+            .flex_wrap()
+            .child(selection_pill(
+                format!("{} selected", s.selected_paths.len()),
+                k,
+            ))
+            .child(el().grow(1.0).min_w(0.0))
+            .child(volume_batch_actions(all_selected, visible_vol_paths, k))
+    } else {
+        let mut r = row()
+            .w_full()
+            .px(20.0)
+            .py(6.0)
+            .gap(12.0)
+            .center_y()
+            .child(back_btn)
+            .child(el().grow(1.0).min_w(0.0));
+        if let Some(b) = binding {
+            let fetched_at = out
+                .tracker_details_fetched_at
+                .get(&b.media_id)
+                .copied()
+                .unwrap_or(0);
+            let age = format_cache_age(fetched_at, now_epoch_secs());
+            let media_id = b.media_id;
+            let refreshing = out.tracker_details_in_flight.contains(&media_id);
+            r = r.child(
+                ghost_icon_button(&icons::REFRESH)
+                    .help(format!("Refresh from AniList (cached {age})"))
+                    .disabled(refreshing)
+                    .on_press(move |st: &mut State| st.force_refresh_series_details(media_id))
+                    .build(k),
+            );
+        }
+        r
+    };
     let header = col()
         .w_full()
         .child(header_row)
@@ -1375,7 +1505,12 @@ pub fn series_details_view(
         entry_count,
         card_cell,
         pane_w,
-        (out.library.version(), series_name, s.card_size as u8),
+        (
+            out.library.version(),
+            series_name,
+            s.card_size as u8,
+            s.selected_paths.len(),
+        ),
         move |_st, pos| {
             let idx = grid_indices_key.get(pos).copied().unwrap_or(pos);
             let mut buf = StackKey::<32>::new();
@@ -1623,7 +1758,7 @@ pub fn continue_reading_view(
         cont_count,
         card_cell,
         pane_w,
-        (lib_ver, prog_ver, s.card_size as u8),
+        (lib_ver, prog_ver, s.card_size as u8, s.selected_paths.len()),
         |st, pos| {
             let idx = st
                 .query_cache
@@ -1662,12 +1797,32 @@ pub fn continue_reading_view(
                 None
             };
             let path = entry.path.clone();
+            let menu_path = path.clone();
+            let mod_path = path.clone();
+            let selected = st.selected_paths.contains(&path);
             let mut card_key = StackKey::<32>::new();
             let _ = write!(&mut card_key, "continue-card-{idx}");
             el().w(cw).child(
                 el().key(card_key.as_str())
                     .w(cw)
-                    .on_press(move |app: &mut State| app.open_cbz(path.clone()))
+                    .on_press_with(rune::Mods::CMD, move |app: &mut State| {
+                        if !app.selected_paths.remove(&mod_path) {
+                            app.selected_paths.insert(mod_path.clone());
+                        }
+                    })
+                    .on_press(move |app: &mut State| {
+                        if !app.selected_paths.is_empty() {
+                            if !app.selected_paths.remove(&path) {
+                                app.selected_paths.insert(path.clone());
+                            }
+                            return;
+                        }
+                        app.open_cbz(path.clone());
+                    })
+                    .on_secondary_press(move |app: &mut State, p, _| {
+                        app.series_menu = None;
+                        app.library_menu = Some((p, menu_path.clone()));
+                    })
                     .child(media_card(
                         MediaCardProps {
                             title: &entry.title,
@@ -1676,7 +1831,7 @@ pub fn continue_reading_view(
                             cover: out.covers.get(&entry.path),
                             placeholder_color: None,
                             size: card_size,
-                            selected: false,
+                            selected,
                             badge: None,
                             footer_pill: None,
                             completed,
@@ -1689,15 +1844,125 @@ pub fn continue_reading_view(
         },
     );
 
-    col()
+    let (cols, grid_w) = grid_metrics(pane_w, card_cell.0);
+    let mut grid_surface = col()
         .w_full()
-        .h_full()
+        .min_h(0.0)
         .px(GRID_PAD_X)
         .py(GRID_PAD_Y)
         .items_center()
-        .scroll(ScrollSpec::default())
-        .child(grid)
-        .scroll_bar_styled(ruka_scrollbar_style(k))
+        .on_drag(move |st: &mut State, drag: &mut Drag, _tx| {
+            // Desktop-only marquee selection: touch drags always scroll normally.
+            if drag.touch() {
+                return;
+            }
+            match drag.phase {
+                Phase::Down => {
+                    let additive = drag.press_mods.shift
+                        || drag.press_mods.ctrl
+                        || drag.press_mods.cmd;
+                    if additive {
+                        st.marquee_seed_paths = st.selected_paths.clone();
+                    } else {
+                        st.marquee_seed_paths.clear();
+                    }
+                    st.marquee = Some(MarqueeState {
+                        scope: MarqueeScope::Volumes,
+                        start: [drag.start_x, drag.start_y],
+                        current: [drag.x, drag.y],
+                        additive,
+                        active: false,
+                    });
+                }
+                Phase::Move => {
+                    let Some(mut m) = st.marquee.filter(|m| m.scope == MarqueeScope::Volumes)
+                    else {
+                        return;
+                    };
+                    m.current = [drag.x, drag.y];
+                    if !m.active && m.moved_enough() {
+                        m.active = true;
+                    }
+                    if m.active {
+                        let hit = intersecting_grid_indices(
+                            m.rect(),
+                            drag.w.max(pane_w),
+                            cont_count,
+                            cols,
+                            grid_w,
+                            card_cell,
+                        );
+                        let mut next = if m.additive {
+                            st.marquee_seed_paths.clone()
+                        } else {
+                            Default::default()
+                        };
+                        let cache = st.query_cache.borrow();
+                        if let Ok(out) = st.out.lock() {
+                            for pos in hit {
+                                if let Some(&idx) = cache.continue_indices.get(pos)
+                                    && let Some(e) = out.library.get(idx)
+                                {
+                                    next.insert(e.path.clone());
+                                }
+                            }
+                        }
+                        st.selected_paths = next;
+                    }
+                    st.marquee = Some(m);
+                }
+                Phase::Up => {
+                    if let Some(m) = st.marquee.take()
+                        && drag.cancelled()
+                        && m.scope == MarqueeScope::Volumes
+                    {
+                        st.selected_paths = std::mem::take(&mut st.marquee_seed_paths);
+                    } else {
+                        st.marquee_seed_paths.clear();
+                    }
+                }
+            }
+        })
+        .child(grid);
+    if let Some(rect_el) = s.marquee.and_then(|m| marquee_overlay(m, MarqueeScope::Volumes, k)) {
+        grid_surface = grid_surface.child(rect_el);
+    }
+
+    let mut root = col().w_full().h_full();
+    if !s.selected_paths.is_empty() {
+        let visible_cont_paths: Rc<[PathBuf]> = s
+            .query_cache
+            .borrow()
+            .continue_indices
+            .iter()
+            .filter_map(|&i| out.library.get(i).map(|e| e.path.clone()))
+            .collect();
+        let all_selected = !visible_cont_paths.is_empty()
+            && visible_cont_paths
+                .iter()
+                .all(|p| s.selected_paths.contains(p));
+        root = root.child(
+            col()
+                .w_full()
+                .child(
+                    row()
+                        .w_full()
+                        .px(20.0)
+                        .py(10.0)
+                        .gap(12.0)
+                        .center_y()
+                        .flex_wrap()
+                        .child(selection_pill(
+                            format!("{} selected", s.selected_paths.len()),
+                            k,
+                        ))
+                        .child(el().grow(1.0).min_w(0.0))
+                        .child(volume_batch_actions(all_selected, visible_cont_paths, k)),
+                )
+                .child(el().w_full().h(1.0).fill(k.c.border_muted)),
+        );
+    }
+    root.child(scroll_view(ScrollSpec::default(), grid_surface, k))
 }
 
 /// Render active library/series right-click context menus onto the top-level window `overlays`

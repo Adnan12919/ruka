@@ -134,12 +134,13 @@ pub enum SettingsTab {
     Trackers,
     Privacy,
     Shortcuts,
+    Updates,
     About,
 }
 
 impl SettingsTab {
     #[cfg(test)]
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Appearance,
         Self::Reader,
         Self::Libraries,
@@ -147,6 +148,7 @@ impl SettingsTab {
         Self::Trackers,
         Self::Privacy,
         Self::Shortcuts,
+        Self::Updates,
         Self::About,
     ];
 
@@ -159,6 +161,7 @@ impl SettingsTab {
             Self::Trackers => "Trackers",
             Self::Privacy => "Privacy",
             Self::Shortcuts => "Shortcuts",
+            Self::Updates => "Updates",
             Self::About => "About",
         }
     }
@@ -172,6 +175,7 @@ impl SettingsTab {
             Self::Trackers => "AniList sync and linked series.",
             Self::Privacy => "App Lock and incognito reading.",
             Self::Shortcuts => "Keymap mode and keyboard bindings.",
+            Self::Updates => "Check for new Ruka releases on GitHub.",
             Self::About => "Version, files, and desktop integration.",
         }
     }
@@ -185,6 +189,7 @@ impl SettingsTab {
             Self::Trackers => &icons::LINK,
             Self::Privacy => &icons::LOCK,
             Self::Shortcuts => &icons::KEYBOARD,
+            Self::Updates => &icons::DOWNLOAD,
             Self::About => &icons::INFO,
         }
     }
@@ -736,6 +741,17 @@ impl State {
             .or_else(|| self.tracker_bindings.get(&series_name.to_ascii_lowercase()))
     }
 
+    /// Clear any active card selection and cancel any in-progress marquee drag.
+    pub fn clear_selection(&mut self) {
+        self.selected_paths.clear();
+        self.selected_series_keys.clear();
+        self.marquee = None;
+        self.marquee_seed_series.clear();
+        self.marquee_seed_paths.clear();
+        self.library_menu = None;
+        self.series_menu = None;
+    }
+
     /// Canonical entry point for opening a Series Details view.
     /// Shows cached AniList details immediately and silently refreshes if missing or >= 24h old.
     pub fn open_series(&mut self, name: String) {
@@ -744,7 +760,7 @@ impl State {
         }
         let media_id = self.lookup_tracker_binding(&name).map(|b| b.media_id);
         self.selected_series = Some(name);
-        self.selected_paths.clear();
+        self.clear_selection();
         self.synopsis_expanded = false;
         self.shell.select(NavSection::Library);
         if let Some(id) = media_id {

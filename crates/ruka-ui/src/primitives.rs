@@ -229,17 +229,17 @@ pub fn media_card(props: MediaCardProps<'_>, k: &Kit) -> El {
         );
     }
 
-    // Subtle top-left AniList micro-pill when linked.
+    // Official AniList logo badge in the top-left corner when linked.
     if props.linked {
         cover_layers = cover_layers.child(
             el().pin(Some(8.0), Some(8.0), None, None).child(
                 el().size(20.0, 20.0)
-                    .radius(6.0)
+                    .radius(5.0)
                     .continuous_corners()
-                    .fill(Color::srgba_u8(12, 16, 26, 195))
-                    .border(1.0, Color::srgba_u8(255, 255, 255, 50))
+                    .clip_rounded(5.0)
+                    .border(1.0, Color::srgba_u8(255, 255, 255, 45))
                     .center()
-                    .child(icon(&icons::ANILIST, 11.0).color(Color::srgba_u8(255, 255, 255, 240))),
+                    .child(icon(&icons::ANILIST_BADGE, 20.0)),
             ),
         );
     }
