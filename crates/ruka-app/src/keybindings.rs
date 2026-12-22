@@ -87,41 +87,22 @@ pub fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
                 if let Key::Text(t) = &e.key {
                     s.vim.take_count();
                     match t.as_str() {
-                        "d" => {
-                            s.double_spread = !s.double_spread;
-                            s.show_toast(if s.double_spread {
-                                "Double-Page Spread: On"
-                            } else {
-                                "Double-Page Spread: Off"
-                            });
-                            s.schedule_save();
-                        }
+                        "d" => s.toggle_double_spread(),
                         "s" => s.cycle_spread_override(),
                         "b" => s.toggle_bookmarks_drawer(),
                         "t" | "z" | "0" => {
-                            s.zoom_pan.fit(tx);
-                            s.sync_zoom_level();
+                            if s.direction == ReadingDirection::VerticalScroll {
+                                s.webtoon_zoom = 1.0;
+                                s.show_toast("Zoom: 100%");
+                            } else {
+                                s.zoom_pan.fit(tx);
+                                s.sync_zoom_level();
+                            }
                         }
-                        "1" => {
-                            s.apply_fit_mode(FitMode::FitPage, tx);
-                            s.show_toast(s.fit.label());
-                            s.schedule_save();
-                        }
-                        "2" => {
-                            s.apply_fit_mode(FitMode::FitWidth, tx);
-                            s.show_toast(s.fit.label());
-                            s.schedule_save();
-                        }
-                        "3" => {
-                            s.apply_fit_mode(FitMode::Original, tx);
-                            s.show_toast(s.fit.label());
-                            s.schedule_save();
-                        }
-                        "4" => {
-                            s.apply_fit_mode(FitMode::FitHeight, tx);
-                            s.show_toast(s.fit.label());
-                            s.schedule_save();
-                        }
+                        "1" => s.apply_fit_action(FitMode::FitPage, tx),
+                        "2" => s.apply_fit_action(FitMode::FitWidth, tx),
+                        "3" => s.apply_fit_action(FitMode::Original, tx),
+                        "4" => s.apply_fit_action(FitMode::FitHeight, tx),
                         _ => {}
                     }
                 }
@@ -251,15 +232,7 @@ pub fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
                 s.jump_to_page(last);
             }
         }
-        Action::ToggleDoubleSpread => {
-            s.double_spread = !s.double_spread;
-            s.show_toast(if s.double_spread {
-                "Double-Page Spread: On"
-            } else {
-                "Double-Page Spread: Off"
-            });
-            s.schedule_save();
-        }
+        Action::ToggleDoubleSpread => s.toggle_double_spread(),
         Action::ToggleWebtoon => s.toggle_webtoon(),
         Action::CycleSpreadOverride => s.cycle_spread_override(),
         Action::ToggleIncognito => s.toggle_incognito(),
@@ -268,27 +241,15 @@ pub fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
                 s.toggle_bookmarks_drawer();
             }
         }
-        Action::FitPage => {
-            s.apply_fit_mode(FitMode::FitPage, tx);
-            s.show_toast(s.fit.label());
-            s.schedule_save();
-        }
-        Action::FitWidth => {
-            s.apply_fit_mode(FitMode::FitWidth, tx);
-            s.show_toast(s.fit.label());
-            s.schedule_save();
-        }
-        Action::FitOriginal => {
-            s.apply_fit_mode(FitMode::Original, tx);
-            s.show_toast(s.fit.label());
-            s.schedule_save();
-        }
-        Action::FitHeight => {
-            s.apply_fit_mode(FitMode::FitHeight, tx);
-            s.show_toast(s.fit.label());
-            s.schedule_save();
-        }
+        Action::FitPage => s.apply_fit_action(FitMode::FitPage, tx),
+        Action::FitWidth => s.apply_fit_action(FitMode::FitWidth, tx),
+        Action::FitOriginal => s.apply_fit_action(FitMode::Original, tx),
+        Action::FitHeight => s.apply_fit_action(FitMode::FitHeight, tx),
         Action::CycleFit => {
+            if s.direction == ReadingDirection::VerticalScroll {
+                s.show_toast("Not available in Webtoon mode");
+                return true;
+            }
             let next = s.fit.next();
             s.apply_fit_mode(next, tx);
             s.show_toast(next.label());

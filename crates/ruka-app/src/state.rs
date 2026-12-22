@@ -130,18 +130,22 @@ pub enum SettingsTab {
     Appearance,
     Reader,
     Libraries,
+    Storage,
     Trackers,
+    Privacy,
     Shortcuts,
     About,
 }
 
 impl SettingsTab {
     #[cfg(test)]
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Appearance,
         Self::Reader,
         Self::Libraries,
+        Self::Storage,
         Self::Trackers,
+        Self::Privacy,
         Self::Shortcuts,
         Self::About,
     ];
@@ -150,21 +154,25 @@ impl SettingsTab {
         match self {
             Self::Appearance => "Appearance",
             Self::Reader => "Reader",
-            Self::Libraries => "Library & Storage",
-            Self::Trackers => "Trackers & Lock",
+            Self::Libraries => "Library",
+            Self::Storage => "Storage",
+            Self::Trackers => "Trackers",
+            Self::Privacy => "Privacy",
             Self::Shortcuts => "Shortcuts",
-            Self::About => "About & System",
+            Self::About => "About",
         }
     }
 
     pub const fn subtitle(self) -> &'static str {
         match self {
-            Self::Appearance => "Theme mode, color presets, reader backdrop, and custom themes",
-            Self::Reader => "Reading direction, fit mode, spreads, webtoon, and input mode",
-            Self::Libraries => "Library layout, watched folders, cache, and remote sources",
-            Self::Trackers => "AniList sync, series bindings, and App Lock",
-            Self::Shortcuts => "Active keyboard bindings grouped by category",
-            Self::About => "Version, paths, memory budget, and desktop integration",
+            Self::Appearance => "Theme, backdrop, surfaces, and custom themes.",
+            Self::Reader => "Reading layout, spreads, and Webtoon strip.",
+            Self::Libraries => "Display defaults and watched folders.",
+            Self::Storage => "Cache, reading data, and reset options.",
+            Self::Trackers => "AniList sync and linked series.",
+            Self::Privacy => "App Lock and incognito reading.",
+            Self::Shortcuts => "Keymap mode and keyboard bindings.",
+            Self::About => "Version, files, and desktop integration.",
         }
     }
 
@@ -172,8 +180,10 @@ impl SettingsTab {
         match self {
             Self::Appearance => &icons::PALETTE,
             Self::Reader => &icons::READER,
-            Self::Libraries => &icons::FOLDER_OPEN,
-            Self::Trackers => &icons::STAR,
+            Self::Libraries => &icons::LIBRARY,
+            Self::Storage => &icons::DATABASE,
+            Self::Trackers => &icons::LINK,
+            Self::Privacy => &icons::LOCK,
             Self::Shortcuts => &icons::KEYBOARD,
             Self::About => &icons::INFO,
         }
@@ -203,7 +213,9 @@ pub struct LibraryQueryCache {
     pub counts_progress_version: u64,
     pub counts: (usize, usize, usize, usize),
     pub series_query: String,
+    pub series_sort_by: SortBy,
     pub series_sort_asc: bool,
+    pub series_progress_version: u64,
     pub series_filter: LibraryFilter,
     pub series_groups: Rc<[SeriesGroup]>,
     pub continue_lib_version: u64,
@@ -1258,16 +1270,8 @@ impl State {
             return;
         };
         match cmd {
-            ExCommand::Double => {
-                self.double_spread = true;
-                self.show_toast("Double-Page Spread: On");
-                self.schedule_save();
-            }
-            ExCommand::Single => {
-                self.double_spread = false;
-                self.show_toast("Double-Page Spread: Off");
-                self.schedule_save();
-            }
+            ExCommand::Double => self.set_double_spread(true),
+            ExCommand::Single => self.set_double_spread(false),
             ExCommand::Layout => self.set_direction(self.direction.next()),
             ExCommand::Incognito => self.toggle_incognito(),
             ExCommand::Help => self.help_open = true,
@@ -1539,6 +1543,63 @@ impl State {
         false
     }
 
+    /// Apply a reader fit shortcut, resetting Webtoon zoom without overwriting paged `self.fit`.
+    pub fn apply_fit_action(&mut self, mode: FitMode, tx: &mut rune::Tx) {
+        if self.direction == ReadingDirection::VerticalScroll {
+            self.webtoon_zoom = 1.0;
+            self.show_toast("Zoom: 100%");
+            self.schedule_save();
+            return;
+        }
+        self.apply_fit_mode(mode, tx);
+        self.show_toast(mode.label());
+        self.schedule_save();
+    }
+
+    /// Set double-page spread mode when in a paged reading direction.
+    pub fn set_double_spread(&mut self, on: bool) {
+        if self.direction == ReadingDirection::VerticalScroll {
+            self.show_toast("Not available in Webtoon mode");
+            return;
+        }
+        self.double_spread = on;
+        self.show_toast(if on {
+            "Double-Page Spread: On"
+        } else {
+            "Double-Page Spread: Off"
+        });
+        self.schedule_save();
+    }
+
+    /// Toggle double-page spread mode when in a paged reading direction.
+    pub fn toggle_double_spread(&mut self) {
+        self.set_double_spread(!self.double_spread);
+    }
+
+    /// Toggle gapless vertical strip spacing for Webtoon mode.
+    pub fn toggle_webtoon_gapless(&mut self) {
+        self.webtoon_gapless = !self.webtoon_gapless;
+        self.show_toast(if self.webtoon_gapless {
+            "Gapless Strip: On"
+        } else {
+            "Gapless Strip: Off"
+        });
+        self.schedule_save();
+    }
+
+    /// Cycle Webtoon horizontal side padding through `0 → 40 → 80 → 140 px`.
+    pub fn cycle_webtoon_padding(&mut self) {
+        let next = match self.webtoon_padding.round() as i32 {
+            0 => 40.0,
+            40 => 80.0,
+            80 => 140.0,
+            _ => 0.0,
+        };
+        self.webtoon_padding = next;
+        self.show_toast(format!("Side Padding: {} px", next as i32));
+        self.schedule_save();
+    }
+
     /// Apply a `FitMode` directly onto `ZoomPan` using the active spread's natural size.
     pub fn apply_fit_mode(&mut self, mode: FitMode, tx: &mut rune::Tx) {
         self.fit = mode;
@@ -1743,6 +1804,10 @@ impl State {
     }
 
     pub fn cycle_spread_override(&mut self) {
+        if self.direction == ReadingDirection::VerticalScroll {
+            self.show_toast("Not available in Webtoon mode");
+            return;
+        }
         let (path, page) = {
             let Ok(out) = self.out.lock() else { return };
             let Some(path) = out.active_path.clone() else {

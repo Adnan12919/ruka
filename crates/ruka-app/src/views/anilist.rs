@@ -233,11 +233,18 @@ fn anilist_details_view(
         })
         .build(k);
 
-    let age = format_cache_age(out.anilist_hub_fetched_at, now_epoch_secs());
-    let refresh_btn = ghost_icon_button(&icons::REFRESH)
-        .help(format!("Refresh from AniList (cached {age})"))
-        .on_press(|st: &mut State| st.request_anilist_hub())
-        .build(k);
+    let refresh_btn = if s.anilist_tab == AniListHubTab::Discover {
+        ghost_icon_button(&icons::REFRESH)
+            .help("Refresh Discover results")
+            .on_press(|st: &mut State| st.request_anilist_browse())
+            .build(k)
+    } else {
+        let age = format_cache_age(out.anilist_hub_fetched_at, now_epoch_secs());
+        ghost_icon_button(&icons::REFRESH)
+            .help(format!("Refresh from AniList (cached {age})"))
+            .on_press(|st: &mut State| st.request_anilist_hub_force(true))
+            .build(k)
+    };
 
     let header = col()
         .w_full()
@@ -452,6 +459,7 @@ fn anilist_details_view(
             .build(k),
         ghost_icon_button(&icons::PLUS)
             .help("Increase progress")
+            .disabled(item.total_progress().is_some_and(|t| item.progress >= t))
             .on_press(move |app: &mut State| {
                 let next = inc_item.progress.saturating_add(1);
                 let capped = inc_item.total_progress().map_or(next, |t| next.min(t));
@@ -544,6 +552,7 @@ fn anilist_details_view(
                 .build(k),
             ghost_icon_button(&icons::PLUS)
                 .help("Increase volume")
+                .disabled(item.total_volumes.is_some_and(|t| item.progress_volumes >= t))
                 .on_press(move |app: &mut State| {
                     let st = inc_v.list_status.unwrap_or(AniListListStatus::Current);
                     let next_v = inc_v.progress_volumes.saturating_add(1);
@@ -930,11 +939,40 @@ pub fn anilist_hub_view(
     }
 
     if filtered_items.is_empty() {
-        let empty_msg = if s.anilist_tab == AniListHubTab::Discover {
-            "Search or tap Refresh to discover trending titles on AniList."
+        let has_query = !s.anilist_search_edit.text.trim().is_empty();
+        let empty_msg = if s.anilist_tab == AniListHubTab::Discover && has_query {
+            format!(
+                "No results found for \"{}\".",
+                s.anilist_search_edit.text.trim()
+            )
+        } else if s.anilist_tab == AniListHubTab::Discover {
+            "Search or tap Refresh to discover trending titles on AniList.".to_owned()
         } else {
-            "No entries match this filter."
+            "No entries match this filter.".to_owned()
         };
+        let mut empty_col = col()
+            .w_full()
+            .grow(1.0)
+            .center()
+            .gap(10.0)
+            .py(32.0)
+            .child(icon(&icons::ANILIST, 32.0).color(k.c.icon_faint))
+            .child(text(empty_msg).font(k.ty.body).color(k.c.text_muted));
+        if has_query {
+            let is_discover = s.anilist_tab == AniListHubTab::Discover;
+            empty_col = empty_col.child(
+                Button::new("Clear Search")
+                    .icon(&icons::CLOSE)
+                    .skin(frosted_button_skin(k))
+                    .on_press(move |st: &mut State| {
+                        st.anilist_search_edit = rune::TextEdit::default();
+                        if is_discover {
+                            st.request_anilist_browse();
+                        }
+                    })
+                    .build(k),
+            );
+        }
         return col()
             .w_full()
             .h_full()
@@ -944,16 +982,7 @@ pub fn anilist_hub_view(
                     .w_full()
                     .grow(1.0)
                     .child(content)
-                    .child(
-                        col()
-                            .w_full()
-                            .grow(1.0)
-                            .center()
-                            .gap(10.0)
-                            .py(32.0)
-                            .child(icon(&icons::ANILIST, 32.0).color(k.c.icon_faint))
-                            .child(text(empty_msg).font(k.ty.body).color(k.c.text_muted)),
-                    ),
+                    .child(empty_col),
             );
     }
 

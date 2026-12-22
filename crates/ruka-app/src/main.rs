@@ -279,24 +279,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .on_press(|s: &mut State| s.set_direction(s.direction.next()))
         .build(k);
 
-    let spread_icon = if s.double_spread {
-        &icons::SPREAD
-    } else {
-        &icons::SINGLE_PAGE
-    };
-    let spread_btn = action_icon_button(spread_icon, Action::ToggleDoubleSpread, s.input_mode)
-        .pressed(s.double_spread)
-        .on_press(|s: &mut State| {
-            s.double_spread = !s.double_spread;
-            s.show_toast(if s.double_spread {
-                "Double-Page Spread: On"
-            } else {
-                "Double-Page Spread: Off"
-            });
-            s.schedule_save();
-        })
-        .build(k);
-
     let back_btn = action_icon_button(&icons::CHEVRON_LEFT, Action::ExitOrClose, s.input_mode)
         .help("Back to Library")
         .on_press(|st: &mut State| st.close_reader())
@@ -305,48 +287,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let is_full_screen = cx.is_full_screen();
     let mut toolbar = Toolbar::new().title(title);
     if s.reading {
-        let zoom_pct = s.effective_zoom_pct();
-        let custom_zoom = if s.direction == ReadingDirection::VerticalScroll {
-            (s.webtoon_zoom - 1.0).abs() > 0.01
-        } else {
-            !s.zoom_pan.fitted()
-        };
-        let mut fit_options: Vec<SelectOption> = FitMode::ALL
-            .into_iter()
-            .map(|m| SelectOption::new(m.id(), m.label()))
-            .collect();
-        let current_fit_id = if custom_zoom {
-            fit_options.insert(0, SelectOption::new("custom-zoom", format!("{zoom_pct}%")));
-            "custom-zoom"
-        } else {
-            s.fit.id()
-        };
-        let fit_select = Select::options("reader-fit-select", fit_options)
-            .icon(&icons::FIT)
-            .label("Zoom & Fit")
-            .current(Some(current_fit_id))
-            .open_state(&s.fit_select, |st: &mut State| &mut st.fit_select)
-            .on_choose(|st: &mut State, id, tx| {
-                if let Some(mode) = FitMode::from_id(id) {
-                    st.apply_fit_mode(mode, tx);
-                    st.show_toast(mode.label());
-                    st.schedule_save();
-                }
-            })
-            .build(k, &mut overlays);
-
-        let bookmarked = out
+        let has_pages = out
             .as_ref()
-            .is_some_and(|o| s.bookmarks.contains(&o.current_page));
-        let bm_icon = if bookmarked {
-            &icons::BOOKMARK_FILLED
-        } else {
-            &icons::BOOKMARK
-        };
-        let bm_btn = action_icon_button(bm_icon, Action::ToggleBookmark, s.input_mode)
-            .pressed(bookmarked)
-            .on_press(|st: &mut State| st.toggle_bookmark())
-            .build(k);
+            .is_some_and(|o| o.error.is_none() && o.page_count > 0);
+        let is_webtoon = s.direction == ReadingDirection::VerticalScroll;
 
         let fs_icon = if is_full_screen {
             &icons::FULLSCREEN_EXIT
@@ -359,14 +303,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .build(k);
 
         toolbar = toolbar.leading(back_btn);
-        if let Some(o) = out.as_ref() {
-            let counter = if o.page_count == 0 {
-                "0 / 0".to_owned()
-            } else {
-                format!("{} / {}", o.current_page + 1, o.page_count)
-            };
+        if has_pages
+            && let Some(o) = out.as_ref()
+        {
             toolbar = toolbar.leading(
-                text(counter)
+                text(format!("{} / {}", o.current_page + 1, o.page_count))
                     .font(k.ty.small_medium)
                     .color(k.c.text_muted),
             );
@@ -388,12 +329,124 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .child(text("Incognito").font(k.ty.caption()).color(k.c.text_muted)),
             );
         }
-        toolbar = toolbar
-            .trailing(fit_select)
-            .trailing(dir_btn)
-            .trailing(spread_btn)
-            .trailing(bm_btn)
-            .trailing(fs_btn);
+        if has_pages {
+            let zoom_pct = s.effective_zoom_pct();
+            let mode_select = if is_webtoon {
+                let mut pad_options = vec![
+                    SelectOption::new("pad-0", "0 px"),
+                    SelectOption::new("pad-40", "40 px"),
+                    SelectOption::new("pad-80", "80 px"),
+                    SelectOption::new("pad-140", "140 px"),
+                ];
+                let current_pad_id = if (s.webtoon_zoom - 1.0).abs() > 0.01 {
+                    pad_options.insert(0, SelectOption::new("reset-zoom", format!("{zoom_pct}%")));
+                    "reset-zoom"
+                } else {
+                    match s.webtoon_padding.round() as i32 {
+                        40 => "pad-40",
+                        80 => "pad-80",
+                        140 => "pad-140",
+                        _ => "pad-0",
+                    }
+                };
+                Select::options("reader-webtoon-pad-select", pad_options)
+                    .icon(&icons::PADDING_X)
+                    .label("Side Padding")
+                    .current(Some(current_pad_id))
+                    .open_state(&s.fit_select, |st: &mut State| &mut st.fit_select)
+                    .on_choose(|st: &mut State, id, _| match id {
+                        "reset-zoom" => {
+                            st.webtoon_zoom = 1.0;
+                            st.show_toast("Zoom: 100%");
+                            st.schedule_save();
+                        }
+                        "pad-40" | "pad-80" | "pad-140" | "pad-0" => {
+                            let val = match id {
+                                "pad-40" => 40.0,
+                                "pad-80" => 80.0,
+                                "pad-140" => 140.0,
+                                _ => 0.0,
+                            };
+                            st.webtoon_padding = val;
+                            st.show_toast(format!("Side Padding: {} px", val as i32));
+                            st.schedule_save();
+                        }
+                        _ => {}
+                    })
+                    .build(k, &mut overlays)
+            } else {
+                let mut fit_options: Vec<SelectOption> = FitMode::ALL
+                    .into_iter()
+                    .map(|m| SelectOption::new(m.id(), m.label()))
+                    .collect();
+                let current_fit_id = if !s.zoom_pan.fitted() {
+                    fit_options.insert(0, SelectOption::new("custom-zoom", format!("{zoom_pct}%")));
+                    "custom-zoom"
+                } else {
+                    s.fit.id()
+                };
+                Select::options("reader-fit-select", fit_options)
+                    .icon(&icons::FIT)
+                    .label("Zoom & Fit")
+                    .current(Some(current_fit_id))
+                    .open_state(&s.fit_select, |st: &mut State| &mut st.fit_select)
+                    .on_choose(|st: &mut State, id, tx| {
+                        if let Some(mode) = FitMode::from_id(id) {
+                            st.apply_fit_mode(mode, tx);
+                            st.show_toast(mode.label());
+                            st.schedule_save();
+                        }
+                    })
+                    .build(k, &mut overlays)
+            };
+
+            let layout_btn = if is_webtoon {
+                let gapless_icon = if s.webtoon_gapless {
+                    &icons::STRIP_GAPLESS
+                } else {
+                    &icons::STRIP_SPACED
+                };
+                ghost_icon_button(gapless_icon)
+                    .help(if s.webtoon_gapless {
+                        "Gapless Strip: On"
+                    } else {
+                        "Gapless Strip: Off"
+                    })
+                    .pressed(s.webtoon_gapless)
+                    .on_press(|st: &mut State| st.toggle_webtoon_gapless())
+                    .build(k)
+            } else {
+                let spread_icon = if s.double_spread {
+                    &icons::SPREAD
+                } else {
+                    &icons::SINGLE_PAGE
+                };
+                action_icon_button(spread_icon, Action::ToggleDoubleSpread, s.input_mode)
+                    .pressed(s.double_spread)
+                    .on_press(|st: &mut State| st.toggle_double_spread())
+                    .build(k)
+            };
+
+            let bookmarked = out
+                .as_ref()
+                .is_some_and(|o| s.bookmarks.contains(&o.current_page));
+            let bm_icon = if bookmarked {
+                &icons::BOOKMARK_FILLED
+            } else {
+                &icons::BOOKMARK
+            };
+            let bm_btn = action_icon_button(bm_icon, Action::ToggleBookmark, s.input_mode)
+                .pressed(bookmarked)
+                .on_press(|st: &mut State| st.toggle_bookmark())
+                .build(k);
+
+            toolbar = toolbar
+                .trailing(mode_select)
+                .trailing(dir_btn)
+                .trailing(layout_btn)
+                .trailing(bm_btn);
+        }
+        toolbar = toolbar.trailing(fs_btn);
     }
     let chrome = cx.chrome_insets();
     let mut toolbar = toolbar;
@@ -1384,6 +1437,76 @@ mod tests {
 
         rt.state.reader_menu = Some(PointerPress { x: 200.0, y: 200.0 });
         rt.frame(3.0 / 60.0);
+    }
+
+    #[test]
+    fn reader_toolbar_adapts_for_webtoon_and_empty_archive() {
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut s = State::default();
+        s.reading = true;
+        s.direction = ReadingDirection::VerticalScroll;
+        s.double_spread = true;
+        {
+            let mut out = s.out.lock().expect("out");
+            out.page_count = 5;
+            out.archive_loaded = true;
+            out.current_page = 0;
+        }
+        let mut rt = Runtime::new(s, view, (1200.0, 800.0), env);
+        rt.frame(0.0);
+        let keys: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .filter_map(|e| e.key)
+            .collect();
+        assert!(
+            !keys.iter().any(|k| k == "reader-fit-select-trigger"),
+            "fit select must be hidden in Webtoon mode"
+        );
+        assert!(
+            keys.iter().any(|k| k == "reader-webtoon-pad-select-trigger"),
+            "side padding select must appear in Webtoon mode"
+        );
+        rt.state.toggle_double_spread();
+        assert!(
+            rt.state.double_spread,
+            "toggle_double_spread must be a no-op in Webtoon mode"
+        );
+        assert_eq!(
+            rt.state.toast_msg.as_deref(),
+            Some("Not available in Webtoon mode")
+        );
+
+        let mut empty = State::default();
+        empty.reading = true;
+        empty.direction = ReadingDirection::RightToLeft;
+        {
+            let mut out = empty.out.lock().expect("out");
+            out.page_count = 0;
+            out.archive_loaded = true;
+        }
+        let mut rt_empty = Runtime::new(empty, view, (1200.0, 800.0), env);
+        rt_empty.frame(0.0);
+        let empty_keys: Vec<String> = rt_empty
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .filter_map(|e| e.key)
+            .collect();
+        assert!(
+            !empty_keys.iter().any(|k| k == "reader-fit-select-trigger"),
+            "fit select must be hidden on empty archive"
+        );
+        assert!(
+            !empty_keys
+                .iter()
+                .any(|k| k == "reader-webtoon-pad-select-trigger"),
+            "webtoon padding select must be hidden on empty archive"
+        );
     }
 
     #[test]

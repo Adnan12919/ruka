@@ -410,6 +410,17 @@ pub fn reader_view(
     let trigger = canvas.on_secondary_press(|st: &mut State, p, _| st.reader_menu = Some(p));
 
     let menu_trigger = if s.reader_menu.is_some() {
+        let is_webtoon = s.direction == ReadingDirection::VerticalScroll;
+        let has_prev_vol = out
+            .active_path
+            .as_deref()
+            .and_then(|p| out.library.adjacent_volume(p, false))
+            .is_some();
+        let has_next_vol = out
+            .active_path
+            .as_deref()
+            .and_then(|p| out.library.adjacent_volume(p, true))
+            .is_some();
         let is_bookmarked = s.bookmarks.contains(&out.current_page);
         let mut menu = context_menu("reader-menu", trigger, s.reader_menu).item(
             MenuItem::new("Bookmark Page")
@@ -425,7 +436,10 @@ pub fn reader_view(
                     st.toggle_bookmark();
                 }),
         );
-        if let Some(prev) = s.jump_history {
+        if let Some(prev) = s
+            .jump_history
+            .filter(|&p| p < out.page_count && p != out.current_page)
+        {
             menu = menu.item(
                 MenuItem::new(format!("Jump Back (p.{})", prev + 1))
                     .icon(&icons::CHEVRON_LEFT)
@@ -447,85 +461,106 @@ pub fn reader_view(
                     }),
             );
         }
-        menu.item(
-            MenuItem::new("Bookmarks…")
-                .icon(&icons::LIST)
-                .shortcut(shortcut_hint(Action::ToggleBookmarksDrawer, s.input_mode))
-                .on_select(|st: &mut State| {
-                    st.reader_menu = None;
-                    st.set_bookmarks_drawer_open(true);
-                }),
-        )
-        .separator()
-        .item(
-            MenuItem::new("Incognito Mode")
-                .icon(if s.incognito {
-                    &icons::EYE_OFF
-                } else {
-                    &icons::EYE
-                })
-                .checked(s.incognito)
-                .shortcut(shortcut_hint(Action::ToggleIncognito, s.input_mode))
-                .on_select(|st: &mut State| {
-                    st.reader_menu = None;
-                    st.toggle_incognito();
-                }),
-        )
-        .item(
-            MenuItem::new("Reader Info")
-                .icon(&icons::INFO)
-                .shortcut(shortcut_hint(Action::ShowReaderInfo, s.input_mode))
-                .on_select(|st: &mut State| {
-                    st.reader_menu = None;
-                    st.show_reader_info();
-                }),
-        )
-        .separator()
-        .item(
-            MenuItem::new("Double-Page Spread")
-                .icon(if s.double_spread {
-                    &icons::SPREAD
-                } else {
-                    &icons::SINGLE_PAGE
-                })
-                .checked(s.double_spread)
-                .shortcut(shortcut_hint(Action::ToggleDoubleSpread, s.input_mode))
-                .on_select(|st: &mut State| {
-                    st.reader_menu = None;
-                    st.double_spread = !st.double_spread;
-                    st.show_toast(if st.double_spread {
-                        "Double-Page Spread: On"
-                    } else {
-                        "Double-Page Spread: Off"
-                    });
-                    st.schedule_save();
-                }),
-        )
-        .item(
-            MenuItem::new(
-                s.spread_override_for(out.active_path.as_deref(), out.current_page)
-                    .label(),
+        menu = menu
+            .item(
+                MenuItem::new("Bookmarks…")
+                    .icon(&icons::LIST)
+                    .shortcut(shortcut_hint(Action::ToggleBookmarksDrawer, s.input_mode))
+                    .on_select(|st: &mut State| {
+                        st.reader_menu = None;
+                        st.set_bookmarks_drawer_open(true);
+                    }),
             )
-            .icon(&icons::SPREAD)
-            .shortcut(shortcut_hint(Action::CycleSpreadOverride, s.input_mode))
-            .on_select(|st: &mut State| {
-                st.reader_menu = None;
-                st.cycle_spread_override();
-            }),
-        )
-        .item(
-            MenuItem::new(format!("Fit: {}", s.fit.label()))
-                .icon(&icons::FIT)
-                .shortcut(shortcut_hint(Action::CycleFit, s.input_mode))
-                .on_select_tx(|st: &mut State, tx: &mut Tx| {
-                    st.reader_menu = None;
-                    let next = st.fit.next();
-                    st.apply_fit_mode(next, tx);
-                    st.show_toast(next.label());
-                    st.schedule_save();
-                }),
-        )
-        .item(
+            .separator()
+            .item(
+                MenuItem::new("Incognito Mode")
+                    .icon(if s.incognito {
+                        &icons::EYE_OFF
+                    } else {
+                        &icons::EYE
+                    })
+                    .checked(s.incognito)
+                    .shortcut(shortcut_hint(Action::ToggleIncognito, s.input_mode))
+                    .on_select(|st: &mut State| {
+                        st.reader_menu = None;
+                        st.toggle_incognito();
+                    }),
+            )
+            .item(
+                MenuItem::new("Reader Info")
+                    .icon(&icons::INFO)
+                    .shortcut(shortcut_hint(Action::ShowReaderInfo, s.input_mode))
+                    .on_select(|st: &mut State| {
+                        st.reader_menu = None;
+                        st.show_reader_info();
+                    }),
+            )
+            .separator();
+        if is_webtoon {
+            menu = menu
+                .item(
+                    MenuItem::new("Gapless Strip")
+                        .icon(if s.webtoon_gapless {
+                            &icons::STRIP_GAPLESS
+                        } else {
+                            &icons::STRIP_SPACED
+                        })
+                        .checked(s.webtoon_gapless)
+                        .on_select(|st: &mut State| {
+                            st.reader_menu = None;
+                            st.toggle_webtoon_gapless();
+                        }),
+                )
+                .item(
+                    MenuItem::new(format!("Side Padding: {} px", s.webtoon_padding.round() as i32))
+                        .icon(&icons::PADDING_X)
+                        .on_select(|st: &mut State| {
+                            st.reader_menu = None;
+                            st.cycle_webtoon_padding();
+                        }),
+                );
+        } else {
+            menu = menu
+                .item(
+                    MenuItem::new("Double-Page Spread")
+                        .icon(if s.double_spread {
+                            &icons::SPREAD
+                        } else {
+                            &icons::SINGLE_PAGE
+                        })
+                        .checked(s.double_spread)
+                        .shortcut(shortcut_hint(Action::ToggleDoubleSpread, s.input_mode))
+                        .on_select(|st: &mut State| {
+                            st.reader_menu = None;
+                            st.toggle_double_spread();
+                        }),
+                )
+                .item(
+                    MenuItem::new(
+                        s.spread_override_for(out.active_path.as_deref(), out.current_page)
+                            .label(),
+                    )
+                    .icon(&icons::SPREAD)
+                    .shortcut(shortcut_hint(Action::CycleSpreadOverride, s.input_mode))
+                    .on_select(|st: &mut State| {
+                        st.reader_menu = None;
+                        st.cycle_spread_override();
+                    }),
+                )
+                .item(
+                    MenuItem::new(format!("Fit: {}", s.fit.label()))
+                        .icon(&icons::FIT)
+                        .shortcut(shortcut_hint(Action::CycleFit, s.input_mode))
+                        .on_select_tx(|st: &mut State, tx: &mut Tx| {
+                            st.reader_menu = None;
+                            let next = st.fit.next();
+                            st.apply_fit_mode(next, tx);
+                            st.show_toast(next.label());
+                            st.schedule_save();
+                        }),
+                );
+        }
+        menu = menu.item(
             MenuItem::new(format!("Mode: {}", s.direction.label()))
                 .icon(match s.direction {
                     ReadingDirection::RightToLeft => &icons::DIR_RTL,
@@ -536,28 +571,34 @@ pub fn reader_view(
                     st.reader_menu = None;
                     st.set_direction(st.direction.next());
                 }),
-        )
-        .separator()
-        .item(
-            MenuItem::new("Previous Volume")
-                .icon(&icons::CHEVRON_LEFT)
-                .shortcut(shortcut_hint(Action::PrevVolume, s.input_mode))
-                .on_select(|st: &mut State| {
-                    st.reader_menu = None;
-                    st.step_volume(false);
-                }),
-        )
-        .item(
-            MenuItem::new("Next Volume")
-                .icon(&icons::CHEVRON_RIGHT)
-                .shortcut(shortcut_hint(Action::NextVolume, s.input_mode))
-                .on_select(|st: &mut State| {
-                    st.reader_menu = None;
-                    st.step_volume(true);
-                }),
-        )
-        .on_close(|st: &mut State| st.reader_menu = None)
-        .build(k, overlays)
+        );
+        if has_prev_vol || has_next_vol {
+            menu = menu.separator();
+            if has_prev_vol {
+                menu = menu.item(
+                    MenuItem::new("Previous Volume")
+                        .icon(&icons::CHEVRON_LEFT)
+                        .shortcut(shortcut_hint(Action::PrevVolume, s.input_mode))
+                        .on_select(|st: &mut State| {
+                            st.reader_menu = None;
+                            st.step_volume(false);
+                        }),
+                );
+            }
+            if has_next_vol {
+                menu = menu.item(
+                    MenuItem::new("Next Volume")
+                        .icon(&icons::CHEVRON_RIGHT)
+                        .shortcut(shortcut_hint(Action::NextVolume, s.input_mode))
+                        .on_select(|st: &mut State| {
+                            st.reader_menu = None;
+                            st.step_volume(true);
+                        }),
+                );
+            }
+        }
+        menu.on_close(|st: &mut State| st.reader_menu = None)
+            .build(k, overlays)
     } else {
         trigger
     };

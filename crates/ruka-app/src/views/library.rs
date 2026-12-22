@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use ruka_core::archive::natural_cmp;
 use ruka_core::cache_store::format_cache_age;
 use ruka_core::library::{LibraryFilter, SeriesGroup, SortBy, canonical_series_key};
 use ruka_core::persistence::now_epoch_secs;
@@ -130,6 +131,8 @@ fn library_item_menu(
     trigger: El,
     path: &Path,
     exists: bool,
+    last_page: usize,
+    page_count: usize,
     selected: bool,
     selected_count: usize,
     anchor: Option<PointerPress>,
@@ -151,7 +154,7 @@ fn library_item_menu(
             )
             .item(
                 MenuItem::new(format!("Mark {selected_count} Unread"))
-                    .icon(&icons::EYE_OFF)
+                    .icon(&icons::CIRCLE)
                     .on_select(|st: &mut State| {
                         st.library_menu = None;
                         st.batch_mark_read(false);
@@ -193,6 +196,8 @@ fn library_item_menu(
             .build(k, overlays);
     }
 
+    let is_completed = page_count > 0 && last_page + 1 >= page_count;
+    let has_progress = last_page > 0;
     let open_path = path.to_path_buf();
     let restart_path = path.to_path_buf();
     let reveal_path = path.to_path_buf();
@@ -205,17 +210,17 @@ fn library_item_menu(
     let prop_path = path.to_path_buf();
     let rem_path = path.to_path_buf();
 
-    context_menu(menu_key, trigger, anchor)
-        .item(
-            MenuItem::new("Open Volume")
-                .icon(&icons::READER)
-                .disabled(!exists)
-                .on_select(move |st: &mut State| {
-                    st.library_menu = None;
-                    st.open_cbz(open_path.clone());
-                }),
-        )
-        .item(
+    let mut menu = context_menu(menu_key, trigger, anchor).item(
+        MenuItem::new("Open Volume")
+            .icon(&icons::READER)
+            .disabled(!exists)
+            .on_select(move |st: &mut State| {
+                st.library_menu = None;
+                st.open_cbz(open_path.clone());
+            }),
+    );
+    if has_progress {
+        menu = menu.item(
             MenuItem::new("Start from Beginning")
                 .icon(&icons::REFRESH)
                 .disabled(!exists)
@@ -224,10 +229,12 @@ fn library_item_menu(
                     st.reset_book_progress(&restart_path);
                     st.open_cbz(restart_path.clone());
                 }),
-        )
+        );
+    }
+    menu = menu
         .item(
             MenuItem::new("Details…")
-                .icon(&icons::READER)
+                .icon(&icons::FILE_TEXT)
                 .on_select(move |st: &mut State| {
                     st.library_menu = None;
                     st.details_path = Some(details_path.clone());
@@ -250,61 +257,66 @@ fn library_item_menu(
                     let _ = tx.reveal_path(&reveal_path);
                 }),
         )
-        .separator()
-        .item(
+        .separator();
+    if !is_completed {
+        menu = menu.item(
             MenuItem::new("Mark as Read")
                 .icon(&icons::CHECK)
                 .on_select(move |st: &mut State| {
                     st.library_menu = None;
                     st.mark_read(&read_path, true);
                 }),
-        )
-        .item(
-            MenuItem::new("Mark as Unread")
-                .icon(&icons::EYE_OFF)
-                .on_select(move |st: &mut State| {
-                    st.library_menu = None;
-                    st.mark_read(&unread_path, false);
-                }),
-        )
-        .item(
-            MenuItem::new("Reset Progress")
-                .icon(&icons::REFRESH)
-                .on_select(move |st: &mut State| {
-                    st.library_menu = None;
-                    st.reset_book_progress(&reset_path);
-                }),
-        )
-        .item(
-            MenuItem::new("Selected")
-                .checked(selected)
-                .on_select(move |st: &mut State| {
-                    st.library_menu = None;
-                    if !st.selected_paths.remove(&sel_path) {
-                        st.selected_paths.insert(sel_path.clone());
-                    }
-                }),
-        )
-        .separator()
-        .item(
-            MenuItem::new("Properties…")
-                .icon(&icons::INFO)
-                .on_select(move |st: &mut State| {
-                    st.library_menu = None;
-                    st.properties_path = Some(prop_path.clone());
-                }),
-        )
-        .item(
-            MenuItem::new("Remove from Library…")
-                .icon(&icons::TRASH)
-                .danger(true)
-                .on_select(move |st: &mut State| {
-                    st.library_menu = None;
-                    st.confirm_action = Some(ConfirmAction::RemoveBooks(vec![rem_path.clone()]));
-                }),
-        )
-        .on_close(|st: &mut State| st.library_menu = None)
-        .build(k, overlays)
+        );
+    }
+    if has_progress {
+        menu = menu
+            .item(
+                MenuItem::new("Mark as Unread")
+                    .icon(&icons::CIRCLE)
+                    .on_select(move |st: &mut State| {
+                        st.library_menu = None;
+                        st.mark_read(&unread_path, false);
+                    }),
+            )
+            .item(
+                MenuItem::new("Reset Progress")
+                    .icon(&icons::REFRESH)
+                    .on_select(move |st: &mut State| {
+                        st.library_menu = None;
+                        st.reset_book_progress(&reset_path);
+                    }),
+            );
+    }
+    menu.item(
+        MenuItem::new("Selected")
+            .checked(selected)
+            .on_select(move |st: &mut State| {
+                st.library_menu = None;
+                if !st.selected_paths.remove(&sel_path) {
+                    st.selected_paths.insert(sel_path.clone());
+                }
+            }),
+    )
+    .separator()
+    .item(
+        MenuItem::new("Properties…")
+            .icon(&icons::INFO)
+            .on_select(move |st: &mut State| {
+                st.library_menu = None;
+                st.properties_path = Some(prop_path.clone());
+            }),
+    )
+    .item(
+        MenuItem::new("Remove from Library…")
+            .icon(&icons::TRASH)
+            .danger(true)
+            .on_select(move |st: &mut State| {
+                st.library_menu = None;
+                st.confirm_action = Some(ConfirmAction::RemoveBooks(vec![rem_path.clone()]));
+            }),
+    )
+    .on_close(|st: &mut State| st.library_menu = None)
+    .build(k, overlays)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -313,6 +325,8 @@ fn series_group_menu(
     trigger: El,
     group_name: String,
     paths: Vec<PathBuf>,
+    any_unread: bool,
+    any_read: bool,
     selected: bool,
     selected_series_count: usize,
     all_selected_paths: Vec<PathBuf>,
@@ -352,7 +366,7 @@ fn series_group_menu(
             )
             .item(
                 MenuItem::new("Mark Selected Unread")
-                    .icon(&icons::EYE_OFF)
+                    .icon(&icons::CIRCLE)
                     .on_select(move |st: &mut State| {
                         st.series_menu = None;
                         for p in &unread_paths {
@@ -392,16 +406,16 @@ fn series_group_menu(
     let unread_paths = paths.clone();
     let series_paths = paths.clone();
     let remove_paths = paths;
-    context_menu(menu_key, trigger, anchor)
-        .item(
-            MenuItem::new("Open Series")
-                .icon(&icons::LIBRARY)
-                .on_select(move |st: &mut State| {
-                    st.series_menu = None;
-                    st.open_series(open_name.clone());
-                }),
-        )
-        .item(
+    let mut menu = context_menu(menu_key, trigger, anchor).item(
+        MenuItem::new("Open Series")
+            .icon(&icons::LIBRARY)
+            .on_select(move |st: &mut State| {
+                st.series_menu = None;
+                st.open_series(open_name.clone());
+            }),
+    );
+    if any_unread {
+        menu = menu.item(
             MenuItem::new(format!("Mark {} Read", read_paths.len()))
                 .icon(&icons::CHECK)
                 .on_select(move |st: &mut State| {
@@ -410,8 +424,10 @@ fn series_group_menu(
                         st.mark_read(p, true);
                     }
                 }),
-        )
-        .item(
+        );
+    }
+    if any_read {
+        menu = menu.item(
             MenuItem::new(format!("Mark {} Unread", unread_paths.len()))
                 .icon(&icons::CIRCLE)
                 .on_select(move |st: &mut State| {
@@ -420,45 +436,46 @@ fn series_group_menu(
                         st.mark_read(p, false);
                     }
                 }),
-        )
-        .item(
-            MenuItem::new("Set Series…")
-                .icon(&icons::LIBRARY)
-                .on_select(move |st: &mut State| {
-                    st.series_menu = None;
-                    st.open_series_dialog(series_paths.clone());
-                }),
-        )
-        .item(
-            MenuItem::new("Track on AniList…")
-                .icon(&icons::ANILIST)
-                .on_select(move |st: &mut State| {
-                    st.series_menu = None;
-                    st.open_link_dialog(track_name.clone());
-                }),
-        )
-        .item(
-            MenuItem::new("Selected")
-                .checked(selected)
-                .on_select(move |st: &mut State| {
-                    st.series_menu = None;
-                    if !st.selected_series_keys.remove(&sel_key) {
-                        st.selected_series_keys.insert(sel_key.clone());
-                    }
-                }),
-        )
-        .separator()
-        .item(
-            MenuItem::new("Remove Series…")
-                .icon(&icons::TRASH)
-                .danger(true)
-                .on_select(move |st: &mut State| {
-                    st.series_menu = None;
-                    st.confirm_action = Some(ConfirmAction::RemoveBooks(remove_paths.clone()));
-                }),
-        )
-        .on_close(|st: &mut State| st.series_menu = None)
-        .build(k, overlays)
+        );
+    }
+    menu.item(
+        MenuItem::new("Set Series…")
+            .icon(&icons::LIBRARY)
+            .on_select(move |st: &mut State| {
+                st.series_menu = None;
+                st.open_series_dialog(series_paths.clone());
+            }),
+    )
+    .item(
+        MenuItem::new("Track on AniList…")
+            .icon(&icons::ANILIST)
+            .on_select(move |st: &mut State| {
+                st.series_menu = None;
+                st.open_link_dialog(track_name.clone());
+            }),
+    )
+    .item(
+        MenuItem::new("Selected")
+            .checked(selected)
+            .on_select(move |st: &mut State| {
+                st.series_menu = None;
+                if !st.selected_series_keys.remove(&sel_key) {
+                    st.selected_series_keys.insert(sel_key.clone());
+                }
+            }),
+    )
+    .separator()
+    .item(
+        MenuItem::new("Remove Series…")
+            .icon(&icons::TRASH)
+            .danger(true)
+            .on_select(move |st: &mut State| {
+                st.series_menu = None;
+                st.confirm_action = Some(ConfirmAction::RemoveBooks(remove_paths.clone()));
+            }),
+    )
+    .on_close(|st: &mut State| st.series_menu = None)
+    .build(k, overlays)
 }
 
 pub fn library_view(
@@ -576,6 +593,7 @@ pub fn library_view(
         .build(k);
 
     let total_count = out.map_or(0, |o| o.library.len());
+    let lib_empty = total_count == 0;
     let importing = out.map_or(0, |o| o.import_in_flight);
     let mut left_slot = row()
         .gap(8.0)
@@ -592,21 +610,38 @@ pub fn library_view(
             );
     }
 
-    let controls = row()
-        .gap(4.0)
-        .center_y()
-        .flex_wrap()
-        .child(filter_btn)
-        .child(sort_mode_btn)
-        .child(sort_btn)
-        .child(card_size_btn)
-        .child(el().w(1.0).h(18.0).mx(4.0).fill(k.c.border_muted))
-        .child(import_files_btn)
-        .child(add_folder_btn);
+    let controls = if lib_empty {
+        row()
+            .gap(4.0)
+            .center_y()
+            .child(import_files_btn)
+            .child(add_folder_btn)
+    } else {
+        row()
+            .gap(4.0)
+            .center_y()
+            .flex_wrap()
+            .child(filter_btn)
+            .child(sort_mode_btn)
+            .child(sort_btn)
+            .child(card_size_btn)
+            .child(el().w(1.0).h(18.0).mx(4.0).fill(k.c.border_muted))
+            .child(import_files_btn)
+            .child(add_folder_btn)
+    };
 
     // Keep the search bar centered inside the main pane on wide viewports, and stack cleanly
     // with wrapping controls on compact/mobile viewports so nothing overlaps or clips.
-    let header_inner = if wide_header {
+    let header_inner = if lib_empty {
+        row()
+            .w_full()
+            .px(20.0)
+            .py(12.0)
+            .gap(12.0)
+            .center_y()
+            .child(left_slot.grow(1.0))
+            .child(controls)
+    } else if wide_header {
         row()
             .w_full()
             .px(20.0)
@@ -650,23 +685,68 @@ pub fn library_view(
     let card_cell = card_size.cell_size();
 
     let lib_ver = out.library.version();
+    let prog_ver = if s.sort_by == SortBy::Title {
+        0
+    } else {
+        s.progress_version
+    };
     let (group_count, series_version): (usize, _) = {
         let mut cache = s.query_cache.borrow_mut();
         if cache.series_lib_version != lib_ver
             || cache.series_query != s.search_edit.text
+            || cache.series_sort_by != s.sort_by
             || cache.series_sort_asc != s.sort_asc
+            || cache.series_progress_version != prog_ver
             || cache.series_filter != s.library_filter
         {
-            let built = out.library.series_groups_filtered(
+            let mut built = out.library.series_groups_filtered(
                 &s.search_edit.text,
                 s.sort_asc,
                 s.library_filter,
             );
+            if s.sort_by != SortBy::Title {
+                let sort_by = s.sort_by;
+                let sort_asc = s.sort_asc;
+                let group_ts = |g: &SeriesGroup, added: bool| -> u64 {
+                    g.entry_indices
+                        .iter()
+                        .filter_map(|&i| out.library.get(i))
+                        .filter_map(|e| s.progress_meta.get(&e.path))
+                        .map(|m| {
+                            if added {
+                                m.date_added_epoch_secs
+                            } else {
+                                m.last_read_epoch_secs
+                            }
+                        })
+                        .max()
+                        .unwrap_or(0)
+                };
+                let group_pct = |g: &SeriesGroup| -> f32 {
+                    if g.total_pages > 0 {
+                        (g.read_pages as f32 / g.total_pages as f32).min(1.0)
+                    } else {
+                        0.0
+                    }
+                };
+                built.sort_by(|a, b| {
+                    let ord = match sort_by {
+                        SortBy::Title => natural_cmp(&a.name, &b.name),
+                        SortBy::LastRead => group_ts(a, false).cmp(&group_ts(b, false)),
+                        SortBy::DateAdded => group_ts(a, true).cmp(&group_ts(b, true)),
+                        SortBy::Progress => group_pct(a).total_cmp(&group_pct(b)),
+                    };
+                    let ord = if sort_asc { ord } else { ord.reverse() };
+                    ord.then_with(|| natural_cmp(&a.name, &b.name))
+                });
+            }
             cache.series_groups = Rc::from(built);
             cache.series_lib_version = lib_ver;
             cache.series_query.clear();
             cache.series_query.push_str(&s.search_edit.text);
+            cache.series_sort_by = s.sort_by;
             cache.series_sort_asc = s.sort_asc;
+            cache.series_progress_version = prog_ver;
             cache.series_filter = s.library_filter;
         }
         (
@@ -674,7 +754,9 @@ pub fn library_view(
             (
                 lib_ver,
                 s.search_edit.text.as_str(),
+                s.sort_by as u8,
                 s.sort_asc,
+                prog_ver,
                 s.library_filter as u8,
                 s.card_size as u8,
                 s.selected_series_keys.len(),
@@ -735,7 +817,7 @@ pub fn library_view(
                             .build(k),
                     )
                     .child(
-                        ghost_icon_button(&icons::EYE_OFF)
+                        ghost_icon_button(&icons::CIRCLE)
                             .help("Mark Selected Unread")
                             .on_press(|st: &mut State| {
                                 let paths = collect_selected_series_paths(st);
@@ -1628,12 +1710,17 @@ pub fn render_library_overlays(
 ) {
     if let Some((anchor, ref path)) = s.library_menu {
         let exists = out.is_some_and(|o| !o.missing_paths.contains(path));
+        let (last_page, page_count) = out
+            .and_then(|o| o.library.get_by_path(path))
+            .map_or((0, 0), |e| (e.last_page, e.page_count));
         let selected = s.selected_paths.contains(path);
         let _ = library_item_menu(
             "lib-card-menu-overlay".to_owned(),
             el().w(0.0).h(0.0),
             path,
             exists,
+            last_page,
+            page_count,
             selected,
             s.selected_paths.len(),
             Some(anchor),
@@ -1643,16 +1730,25 @@ pub fn render_library_overlays(
     } else if let Some((anchor, ref group_name)) = s.series_menu {
         let sel_key = canonical_series_key(group_name);
         let selected = s.selected_series_keys.contains(&sel_key);
-        let group_paths: Vec<PathBuf> = out
-            .and_then(|o| o.library.series_group_by_name(group_name))
-            .map(|group| {
-                group
-                    .entry_indices
-                    .iter()
-                    .filter_map(|&i| out.and_then(|o| o.library.get(i).map(|e| e.path.clone())))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut group_paths = Vec::new();
+        let mut any_unread = false;
+        let mut any_read = false;
+        if let Some(o) = out
+            && let Some(group) = o.library.series_group_by_name(group_name)
+        {
+            for &i in &group.entry_indices {
+                if let Some(e) = o.library.get(i) {
+                    group_paths.push(e.path.clone());
+                    let completed = e.page_count > 0 && e.last_page + 1 >= e.page_count;
+                    if !completed {
+                        any_unread = true;
+                    }
+                    if e.last_page > 0 {
+                        any_read = true;
+                    }
+                }
+            }
+        }
         let all_selected_paths: Vec<PathBuf> = if selected && s.selected_series_keys.len() > 1 {
             let mut acc = Vec::new();
             let cache = s.query_cache.borrow();
@@ -1676,6 +1772,8 @@ pub fn render_library_overlays(
             el().w(0.0).h(0.0),
             group_name.clone(),
             group_paths,
+            any_unread,
+            any_read,
             selected,
             s.selected_series_keys.len(),
             all_selected_paths,

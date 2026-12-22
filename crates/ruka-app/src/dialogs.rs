@@ -2,7 +2,6 @@
 
 use ruka_core::input::{Action, InputMode, KEYBINDINGS, KeybindingEntry};
 use ruka_core::library::{LibraryEntry, LibraryFilter, LibraryIndex, SortBy, format_utc_timestamp};
-use ruka_core::memory::{gpu_budget_tiers, system_memory_budget};
 use ruka_core::persistence::{PersistedSettings, ThemeMode, default_state_path};
 use ruka_core::reader::{FitMode, ReadingDirection};
 use ruka_core::themes::{BUILTIN_THEMES, BuiltinTheme, ReaderBackdrop, themes_toml_path};
@@ -15,7 +14,7 @@ use ruka_ui::primitives::{
 use ruka_ui::shell::{RukaSidebarSection, build_sidebar_pane, ruka_sidebar_row, scaled_text_style};
 use ruka_ui::theme::{CardRounding, is_color_dark};
 use rune::Color;
-use rune::{Cx, El, ScrollSpec, SwipeEdge, SystemMaterial, Tx, col, el, icon, row, text};
+use rune::{Cx, El, ScrollSpec, SwipeEdge, SystemMaterial, Transition, Tx, col, el, icon, row, text};
 use rune_kit::shell::{SidebarToggle, SplitView, Toolbar};
 use rune_kit::{
     Badge, Button, ButtonSkin, ButtonVariant, Callout, CopyButton, DescriptionList, Dialog,
@@ -376,7 +375,8 @@ fn settings_pane_content(
                 .build(k);
 
             let themes_path = themes_toml_path();
-            let mut custom_rows = vec![pref_row(
+            let mut custom_rows = vec![pref_row_icon(
+                Some(&icons::FILE_TEXT),
                 "Custom Themes File",
                 Some(&themes_path.to_string_lossy()),
                 row()
@@ -442,12 +442,6 @@ fn settings_pane_content(
                 );
             }
 
-            let is_default = s.settings_are_default();
-            let reset_btn = Button::new("Reset to Defaults")
-                .disabled(is_default)
-                .on_press(|st: &mut State| st.confirm_action = Some(ConfirmAction::ResetSettings))
-                .build(k);
-
             col()
                 .w_full()
                 .gap(16.0)
@@ -474,35 +468,30 @@ fn settings_pane_content(
                     "Surfaces",
                     vec![
                         pref_row_icon(
-                            Some(&icons::EYE),
+                            Some(&icons::LAYERS),
                             "Transparency & Blur",
-                            None,
+                            Some("Frosted glass panels and dialogs."),
                             blur_switch,
                             k,
                         ),
                         pref_row_icon(
-                            Some(&icons::GRID),
+                            Some(&icons::CORNER_RADIUS),
                             "Corner Rounding",
-                            None,
+                            Some("Card and dialog edge radius."),
                             rounding_control,
                             k,
                         ),
-                        pref_row_icon(Some(&icons::FIT), "Preview", None, preview_tile, k),
+                        pref_row_icon(
+                            Some(&icons::PALETTE),
+                            "Preview",
+                            Some("Live surface and accent sample."),
+                            preview_tile,
+                            k,
+                        ),
                     ],
                     k,
                 ))
                 .child(pref_group("Custom Themes", custom_rows, k))
-                .child(pref_group(
-                    "Defaults",
-                    vec![pref_row_icon(
-                        Some(&icons::REFRESH),
-                        "Reset Preferences",
-                        None,
-                        reset_btn,
-                        k,
-                    )],
-                    k,
-                ))
         }
         SettingsTab::Reader => {
             let dir_idx = match s.direction {
@@ -643,26 +632,10 @@ fn settings_pane_content(
                         .build(k),
                 );
 
-            let incognito_switch = Switch::new(s.incognito)
-                .on_toggle(|st: &mut State| st.toggle_incognito())
-                .build(k);
-
             let auto_hide_toolbar_switch = Switch::new(s.auto_hide_toolbar)
                 .on_toggle(|st: &mut State| {
                     st.auto_hide_toolbar = !st.auto_hide_toolbar;
                     st.toolbar_hovered = false;
-                    st.schedule_save();
-                })
-                .build(k);
-
-            let vim_switch = Switch::new(vim_on)
-                .on_toggle(|st: &mut State| {
-                    st.input_mode = if st.input_mode == InputMode::Vim {
-                        InputMode::Standard
-                    } else {
-                        InputMode::Vim
-                    };
-                    st.vim.clear_pending();
                     st.schedule_save();
                 })
                 .build(k);
@@ -676,29 +649,35 @@ fn settings_pane_content(
                         pref_row_icon(
                             Some(&icons::DIR_RTL),
                             "Reading Direction",
-                            None,
+                            Some("Default page order for new books."),
                             dir_control,
                             k,
                         ),
-                        pref_row_icon(Some(&icons::FIT), "Default Fit", None, fit_control, k),
+                        pref_row_icon(
+                            Some(&icons::FIT),
+                            "Default Fit",
+                            Some("Initial scaling for paged reading."),
+                            fit_control,
+                            k,
+                        ),
                         pref_row_icon(
                             Some(&icons::SPREAD),
                             "Double-Page Spread",
-                            None,
+                            Some("Display two facing pages side by side."),
                             spread_switch,
                             k,
                         ),
                         pref_row_icon(
                             Some(&icons::SINGLE_PAGE),
                             "First Page as Cover",
-                            None,
+                            Some("Keep page 1 solo in spread mode."),
                             cover_switch,
                             k,
                         ),
                         pref_row_icon(
                             Some(&icons::ASPECT_RATIO),
                             "Wide Spread Ratio",
-                            Some("Width/height threshold for solo spreads"),
+                            Some("Aspect ratio for solo wide pages."),
                             ratio_control,
                             k,
                         ),
@@ -709,16 +688,16 @@ fn settings_pane_content(
                     "Webtoon",
                     vec![
                         pref_row_icon(
-                            Some(&icons::VERTICAL_SCROLL),
+                            Some(&icons::STRIP_GAPLESS),
                             "Gapless Strip",
-                            None,
+                            Some("Remove vertical spacing between pages."),
                             webtoon_gapless_switch,
                             k,
                         ),
                         pref_row_icon(
                             Some(&icons::PADDING_X),
                             "Side Padding",
-                            None,
+                            Some("Horizontal margins around vertical pages."),
                             webtoon_pad_control,
                             k,
                         ),
@@ -726,34 +705,20 @@ fn settings_pane_content(
                     k,
                 ))
                 .child(pref_group(
-                    "Behavior",
+                    "Controls",
                     vec![
                         pref_row_icon(
                             Some(&icons::SEARCH),
                             "Remember Zoom",
-                            None,
+                            Some("Restore your last zoom level on open."),
                             remember_zoom_switch,
                             k,
                         ),
                         pref_row_icon(
-                            Some(&icons::EYE_OFF),
-                            "Incognito Mode",
-                            Some("Pause history, bookmarks, and marks"),
-                            incognito_switch,
-                            k,
-                        ),
-                        pref_row_icon(
                             Some(&icons::SIDEBAR),
-                            "Auto-Hide Reader Toolbar",
-                            Some("Hide top bar while reading; hover top edge to reveal"),
+                            "Auto-Hide Toolbar",
+                            Some("Hide the top bar while reading; hover to reveal."),
                             auto_hide_toolbar_switch,
-                            k,
-                        ),
-                        pref_row_icon(
-                            Some(&icons::KEYBOARD),
-                            "Vim Mode",
-                            Some("h/j/k/l, counts, marks, and :commands"),
-                            vim_switch,
                             k,
                         ),
                     ],
@@ -795,13 +760,14 @@ fn settings_pane_content(
                         .build(k)
                 };
                 let subtitle = if connected {
-                    "Synced automatically when you finish a volume or chapter"
+                    "Syncs finished volumes and chapters automatically."
                 } else if effective_client_id.is_empty() {
-                    "Ready to link once this build has a registered app ID"
+                    "Missing Client ID in this build."
                 } else {
-                    "Opens your browser to sign in and authorize Ruka"
+                    "Sign in through your browser to authorize Ruka."
                 };
-                pref_row(
+                pref_row_icon(
+                    Some(&icons::ANILIST),
                     provider.label(),
                     Some(subtitle),
                     row().gap(8.0).center_y().child(badge).child(action_btn),
@@ -864,7 +830,7 @@ fn settings_pane_content(
                     );
                 account_rows.push(profile_row);
             }
-            let accounts_group = pref_group("Tracking Account", account_rows, k);
+            let accounts_group = pref_group("Account", account_rows, k);
 
             let mut binding_rows: Vec<El> = Vec::new();
             let mut bindings: Vec<_> = s.tracker_bindings.iter().collect();
@@ -877,7 +843,8 @@ fn settings_pane_content(
                     binding.media_id,
                     binding.sync_unit.label()
                 );
-                binding_rows.push(pref_row(
+                binding_rows.push(pref_row_icon(
+                    Some(&icons::LINK),
                     &binding.title_snapshot,
                     Some(&desc),
                     Button::new("Unlink")
@@ -888,56 +855,11 @@ fn settings_pane_content(
             }
             if binding_rows.is_empty() {
                 binding_rows.push(
-                    col().w_full().px(14.0).py(10.0).child(
-                        text("No series linked yet. Open a Series and click Track on AniList.")
+                    col().w_full().px(14.0).py(12.0).child(
+                        text("No linked series. Open a series and choose Track on AniList.")
                             .font(k.ty.caption())
                             .color(k.c.text_muted),
                     ),
-                );
-            }
-
-            let lock_enabled = s.app_lock.is_some();
-            let lock_input = TextInput::new(&s.lock_setup_input)
-                .placeholder("Min 4 chars")
-                .width(Some(160.0))
-                .on_edit(|st: &mut State| &mut st.lock_setup_input)
-                .build(k);
-            let mut lock_actions = row().gap(6.0).center_y().child(lock_input).child(
-                Button::new(if lock_enabled { "Update" } else { "Enable" })
-                    .on_press(|st: &mut State| st.enable_app_lock())
-                    .build(k),
-            );
-            if lock_enabled {
-                lock_actions = lock_actions.child(
-                    Button::new("Lock Now")
-                        .on_press(|st: &mut State| st.lock_app())
-                        .build(k),
-                );
-            }
-            let mut lock_rows = vec![pref_row(
-                "App Lock",
-                Some("Passcode-protected startup lock"),
-                lock_actions,
-                k,
-            )];
-            if lock_enabled {
-                lock_rows.push(pref_row(
-                    "Disable App Lock",
-                    Some("Remove passcode protection on startup"),
-                    Button::new("Disable")
-                        .skin(ButtonSkin::for_variant(k, ButtonVariant::Danger))
-                        .on_press(|st: &mut State| st.disable_app_lock())
-                        .build(k),
-                    k,
-                ));
-            }
-            if let Some(err) = s.lock_setup_error.as_deref() {
-                lock_rows.push(
-                    col()
-                        .w_full()
-                        .px(14.0)
-                        .py(8.0)
-                        .child(Callout::danger().description(err).build(k)),
                 );
             }
 
@@ -947,16 +869,17 @@ fn settings_pane_content(
             } else {
                 format!("{queue_count} pending")
             };
-            let mut sync_rows = vec![pref_row(
-                "Offline Sync Queue",
-                Some("Finished volumes and chapters sync automatically when online"),
+            let mut sync_rows = vec![pref_row_icon(
+                Some(&icons::CLOUD_UPLOAD),
+                "Offline Queue",
+                Some("Pending updates sync when you reconnect."),
                 row()
                     .gap(8.0)
                     .center_y()
                     .child(Badge::new(queue_badge).build(k))
                     .child(
                         Button::new("Sync Now")
-                            .disabled(queue_count == 0)
+                            .disabled(!s.anilist_connected || queue_count == 0)
                             .on_press(|st: &mut State| st.flush_tracker_queue())
                             .build(k),
                     ),
@@ -976,9 +899,153 @@ fn settings_pane_content(
                 .w_full()
                 .gap(16.0)
                 .child(accounts_group)
-                .child(pref_group("Sync Queue", sync_rows, k))
+                .child(pref_group("Sync", sync_rows, k))
                 .child(pref_group("Linked Series", binding_rows, k))
-                .child(pref_group("Privacy & App Lock", lock_rows, k))
+        }
+        SettingsTab::Privacy => {
+            let lock_enabled = s.app_lock.is_some();
+            let lock_input = TextInput::new(&s.lock_setup_input)
+                .placeholder("Min. 4 characters")
+                .width(Some(160.0))
+                .on_edit(|st: &mut State| &mut st.lock_setup_input)
+                .build(k);
+            let mut lock_actions = row().gap(6.0).center_y().child(lock_input).child(
+                Button::new(if lock_enabled { "Update" } else { "Enable" })
+                    .on_press(|st: &mut State| st.enable_app_lock())
+                    .build(k),
+            );
+            if lock_enabled {
+                lock_actions = lock_actions.child(
+                    Button::new("Lock Now")
+                        .on_press(|st: &mut State| st.lock_app())
+                        .build(k),
+                );
+            }
+            let mut lock_rows = vec![pref_row_icon(
+                Some(&icons::LOCK),
+                "Passcode",
+                Some("Require a passcode when Ruka opens."),
+                lock_actions,
+                k,
+            )];
+            if lock_enabled {
+                lock_rows.push(pref_row_icon(
+                    Some(&icons::CLOSE),
+                    "Disable App Lock",
+                    Some("Remove startup passcode protection."),
+                    Button::new("Disable")
+                        .skin(ButtonSkin::for_variant(k, ButtonVariant::Danger))
+                        .on_press(|st: &mut State| st.disable_app_lock())
+                        .build(k),
+                    k,
+                ));
+            }
+            if let Some(err) = s.lock_setup_error.as_deref() {
+                lock_rows.push(
+                    col()
+                        .w_full()
+                        .px(14.0)
+                        .py(8.0)
+                        .child(Callout::danger().description(err).build(k)),
+                );
+            }
+
+            let incognito_switch = Switch::new(s.incognito)
+                .on_toggle(|st: &mut State| st.toggle_incognito())
+                .build(k);
+
+            col()
+                .w_full()
+                .gap(16.0)
+                .child(pref_group("App Lock", lock_rows, k))
+                .child(pref_group(
+                    "Reading",
+                    vec![pref_row_icon(
+                        Some(&icons::EYE_OFF),
+                        "Incognito Mode",
+                        Some("Pause history, bookmarks, and reading marks."),
+                        incognito_switch,
+                        k,
+                    )],
+                    k,
+                ))
+        }
+        SettingsTab::Storage => {
+            let cache_bytes = out.map_or(0, |o| o.cover_cache_bytes);
+            let is_default = s.settings_are_default();
+
+            col()
+                .w_full()
+                .gap(16.0)
+                .child(pref_group(
+                    "Cache",
+                    vec![pref_row_icon(
+                        Some(&icons::DATABASE),
+                        "Cover Cache",
+                        Some("Cached thumbnails for faster library startup."),
+                        row()
+                            .gap(8.0)
+                            .center_y()
+                            .child(Badge::new(format_bytes(cache_bytes)).build(k))
+                            .child(
+                                ghost_icon_button(&icons::TRASH)
+                                    .help("Clear Cover Cache")
+                                    .disabled(cache_bytes == 0)
+                                    .on_press(|st: &mut State| {
+                                        if let Some(tx) = &st.import_tx {
+                                            let _ = tx.send(crate::state::ImportCmd::ClearCoverCache);
+                                        }
+                                        st.show_toast("Clearing cover cache…");
+                                    })
+                                    .build(k),
+                            ),
+                        k,
+                    )],
+                    k,
+                ))
+                .child(pref_group(
+                    "Reset",
+                    vec![
+                        pref_row_icon(
+                            Some(&icons::REFRESH),
+                            "Reading Progress",
+                            Some("Clear last-read pages, bookmarks, and marks."),
+                            ghost_icon_button(&icons::REFRESH)
+                                .help("Reset Reading Progress")
+                                .on_press(|st: &mut State| {
+                                    st.confirm_action = Some(ConfirmAction::ResetProgress);
+                                })
+                                .build(k),
+                            k,
+                        ),
+                        pref_row_icon(
+                            Some(&icons::TRASH),
+                            "Library Index",
+                            Some("Remove indexed entries; files stay on disk."),
+                            IconButton::new(&icons::TRASH)
+                                .variant(rune_kit::IconButtonVariant::GhostDanger)
+                                .help("Clear Library Index")
+                                .on_press(|st: &mut State| {
+                                    st.confirm_action = Some(ConfirmAction::ClearLibrary);
+                                })
+                                .build(k),
+                            k,
+                        ),
+                        pref_row_icon(
+                            Some(&icons::SETTINGS),
+                            "Preferences",
+                            Some("Restore all settings to their default values."),
+                            Button::new("Reset")
+                                .disabled(is_default)
+                                .on_press(|st: &mut State| {
+                                    st.confirm_action = Some(ConfirmAction::ResetSettings);
+                                })
+                                .build(k),
+                            k,
+                        ),
+                    ],
+                    k,
+                ))
         }
         SettingsTab::Shortcuts => {
             let mode_control = SegmentedControl::new(
@@ -1015,18 +1082,19 @@ fn settings_pane_content(
                 .w_full()
                 .gap(16.0)
                 .child(pref_group(
-                    "Active Keymap",
-                    vec![pref_row(
+                    "Keymap",
+                    vec![pref_row_icon(
+                        Some(&icons::KEYBOARD),
                         "Input Mode",
-                        Some("All shortcuts, help overlays, tooltips, and menus update live"),
+                        Some("Updates shortcuts, hints, and menus immediately."),
                         mode_control,
                         k,
                     )],
                     k,
                 ))
-                .child(build_group("Page & Volume Navigation", "navigation"))
-                .child(build_group("View, Fit & Zoom", "view"))
-                .child(build_group("Reader Modes & Bookmarks", "reader"))
+                .child(build_group("Navigation", "navigation"))
+                .child(build_group("View & Zoom", "view"))
+                .child(build_group("Reader & Bookmarks", "reader"))
                 .child(build_group("Library & Window", "app"))
         }
         SettingsTab::Libraries => {
@@ -1101,9 +1169,10 @@ fn settings_pane_content(
             .build(k);
 
             let mut folder_rows: Vec<El> = vec![
-                pref_row(
+                pref_row_icon(
+                    Some(&icons::REFRESH),
                     "Auto-Watch Folders",
-                    Some("Automatically detect added or removed CBZ files via native filesystem events"),
+                    Some("Detect added or removed CBZ files automatically."),
                     Switch::new(s.watch_folders)
                         .on_toggle(|st: &mut State| {
                             st.watch_folders = !st.watch_folders;
@@ -1118,9 +1187,10 @@ fn settings_pane_content(
                         .build(k),
                     k,
                 ),
-                pref_row(
-                    "Add Library Folder",
-                    Some("Scan a directory recursively for .cbz archives"),
+                pref_row_icon(
+                    Some(&icons::FOLDER_OPEN),
+                    "Add Folder",
+                    Some("Scan a directory recursively for CBZ archives."),
                     add_folder_button("Add Folder", k),
                     k,
                 ),
@@ -1150,141 +1220,76 @@ fn settings_pane_content(
                             })
                             .build(k),
                     );
-                folder_rows.push(pref_row(&label, None, actions, k));
+                folder_rows.push(pref_row_icon(Some(&icons::FOLDER), &label, None, actions, k));
             }
             if s.library_folders.is_empty() {
                 folder_rows.push(
-                    col().w_full().px(14.0).py(10.0).child(
-                        text("No folders configured yet.")
+                    col().w_full().px(14.0).py(12.0).child(
+                        text("No folders added yet.")
                             .font(k.ty.caption())
                             .color(k.c.text_muted),
                     ),
                 );
             }
 
-            let cache_bytes = out.map_or(0, |o| o.cover_cache_bytes);
-            let total_budget = system_memory_budget();
-            let (resident, volatile) = gpu_budget_tiers(total_budget);
-
-            let data_group = pref_group(
-                "Data & Cache",
-                vec![
-                    pref_row(
-                        "Disk Cover Cache",
-                        Some("Cached cover thumbnails for instant library startup"),
-                        row()
-                            .gap(8.0)
-                            .center_y()
-                            .child(Badge::new(format_bytes(cache_bytes)).build(k))
-                            .child(
-                                ghost_icon_button(&icons::TRASH)
-                                    .help("Clear Cover Cache")
-                                    .on_press(|st: &mut State| {
-                                        if let Some(tx) = &st.import_tx {
-                                            let _ = tx.send(crate::state::ImportCmd::ClearCoverCache);
-                                        }
-                                        st.show_toast("Clearing cover cache…");
-                                    })
-                                    .build(k),
-                            ),
-                        k,
-                    ),
-                    pref_row(
-                        "GPU Page Cache Budget",
-                        Some(&format!(
-                            "Resident {} · Volatile {} (adaptive from host RAM)",
-                            format_bytes(resident),
-                            format_bytes(volatile),
-                        )),
-                        Badge::new(format_bytes(total_budget)).build(k),
-                        k,
-                    ),
-                    pref_row(
-                        "Reading Progress",
-                        Some("Reset last-read pages, bookmarks, and Vim marks for all volumes"),
-                        ghost_icon_button(&icons::REFRESH)
-                            .help("Reset Reading Progress")
-                            .on_press(|st: &mut State| {
-                                st.confirm_action = Some(ConfirmAction::ResetProgress);
-                            })
-                            .build(k),
-                        k,
-                    ),
-                    pref_row(
-                        "Library Index",
-                        Some("Remove all indexed CBZ entries and metadata (files stay on disk)"),
-                        IconButton::new(&icons::TRASH)
-                            .variant(rune_kit::IconButtonVariant::GhostDanger)
-                            .help("Clear Library Index")
-                            .on_press(|st: &mut State| {
-                                st.confirm_action = Some(ConfirmAction::ClearLibrary);
-                            })
-                            .build(k),
-                        k,
-                    ),
-                ],
-                k,
-            );
-
-            let count_badge = Badge::new(format!("{}", s.remote_sources.len())).build(k);
-            let remote_sub = if s.remote_sources.is_empty() {
-                "No remote sources configured yet"
-            } else {
-                "Configured remote sources sync progress and chapters"
-            };
-
-            col()
+            let mut lib_col = col()
                 .w_full()
                 .gap(16.0)
                 .child(pref_group(
-                    "Library Display",
+                    "Display",
                     vec![
-                        pref_row(
+                        pref_row_icon(
+                            Some(&icons::GRID),
                             "Card Size",
-                            Some("Adjust manga cover card dimensions across library views"),
+                            Some("Cover dimensions across library grids."),
                             card_size_control,
                             k,
                         ),
-                        pref_row(
+                        pref_row_icon(
+                            Some(&icons::SORT_ALPHA),
                             "Default Sort",
-                            Some("Choose how library entries are ordered"),
+                            Some("How series and volumes are ordered."),
                             sort_control,
                             k,
                         ),
-                        pref_row(
+                        pref_row_icon(
+                            Some(&icons::SORT_ASC),
                             "Sort Direction",
-                            Some("Ascending or descending sort order"),
+                            Some("Ascending or descending order."),
                             order_control,
                             k,
                         ),
-                        pref_row(
+                        pref_row_icon(
+                            Some(&icons::FILTER),
                             "Default Filter",
-                            Some("Filter library by reading completion state"),
+                            Some("Filter items by reading status."),
                             filter_control,
                             k,
                         ),
                     ],
                     k,
                 ))
-                .child(pref_group("Local Folders", folder_rows, k))
-                .child(data_group)
-                .child(pref_group(
+                .child(pref_group("Watched Folders", folder_rows, k));
+            if !s.remote_sources.is_empty() {
+                let count_badge = Badge::new(format!("{}", s.remote_sources.len())).build(k);
+                lib_col = lib_col.child(pref_group(
                     "Remote Sources",
-                    vec![pref_row(
+                    vec![pref_row_icon(
+                        Some(&icons::CLOUD_UPLOAD),
                         "Komga, OPDS & WebDAV",
-                        Some(remote_sub),
+                        Some("Configured remote servers."),
                         count_badge,
                         k,
                     )],
                     k,
-                ))
+                ));
+            }
+            lib_col
         }
         SettingsTab::About => {
             let state_path = default_state_path();
             let themes_path = themes_toml_path();
             let lib_count = out.map_or(0, |o| o.library.len());
-            let total_budget = system_memory_budget();
-            let (resident, volatile) = gpu_budget_tiers(total_budget);
 
             col()
                 .w_full()
@@ -1292,36 +1297,27 @@ fn settings_pane_content(
                 .child(pref_group(
                     "Application",
                     vec![
-                        pref_row(
+                        pref_row_icon(
+                            Some(&icons::INFO),
                             "Ruka",
-                            Some("Native GPU-accelerated CBZ manga and comic book reader built on Rune"),
+                            Some("GPU-accelerated CBZ manga and comic reader."),
                             Badge::new(format!("v{}", env!("CARGO_PKG_VERSION"))).build(k),
                             k,
                         ),
-                        pref_row(
+                        pref_row_icon(
+                            Some(&icons::FILE_TEXT),
                             "Supported Formats",
-                            Some("Zero-extraction streaming .cbz archives"),
+                            Some("Streaming CBZ archives without extraction."),
                             Badge::new("JPEG · PNG · AVIF · JXL").build(k),
                             k,
                         ),
-                        pref_row(
-                            "Indexed Library",
-                            Some("Volumes and configured watch folders"),
+                        pref_row_icon(
+                            Some(&icons::LIBRARY),
+                            "Library",
+                            Some("Indexed volumes and watched folders."),
                             Badge::new(format!(
                                 "{lib_count} volumes · {} folders",
                                 s.library_folders.len()
-                            ))
-                            .build(k),
-                            k,
-                        ),
-                        pref_row(
-                            "Memory Budget",
-                            Some("Adaptive host RAM cache split into GPU tiers"),
-                            Badge::new(format!(
-                                "{} ({} / {})",
-                                format_bytes(total_budget),
-                                format_bytes(resident),
-                                format_bytes(volatile),
                             ))
                             .build(k),
                             k,
@@ -1330,9 +1326,10 @@ fn settings_pane_content(
                     k,
                 ))
                 .child(pref_group(
-                    "Files & Config",
+                    "Configuration",
                     vec![
-                        pref_row(
+                        pref_row_icon(
+                            Some(&icons::FILE_TEXT),
                             "State File",
                             Some(&state_path.to_string_lossy()),
                             row()
@@ -1342,7 +1339,8 @@ fn settings_pane_content(
                                 .child(reveal_button(state_path.clone(), "Reveal state.json", k)),
                             k,
                         ),
-                        pref_row(
+                        pref_row_icon(
+                            Some(&icons::PALETTE),
                             "Themes File",
                             Some(&themes_path.to_string_lossy()),
                             row()
@@ -1358,10 +1356,11 @@ fn settings_pane_content(
                 .child(pref_group(
                     "Desktop Integration",
                     vec![
-                        pref_row(
-                            "Linux Desktop Entry",
-                            Some("Install .desktop entry for .cbz file associations"),
-                            Button::new("Install Entry")
+                        pref_row_icon(
+                            Some(&icons::DOWNLOAD),
+                            "Desktop Entry",
+                            Some("Register Ruka for .cbz file associations."),
+                            Button::new("Install")
                                 .icon(&icons::DOWNLOAD)
                                 .on_press(|st: &mut State| {
                                     if let Ok(exe) = std::env::current_exe() {
@@ -1379,10 +1378,11 @@ fn settings_pane_content(
                                 .build(k),
                             k,
                         ),
-                        pref_row(
+                        pref_row_icon(
+                            Some(&icons::DOWNLOAD),
                             "Application Icon",
-                            Some("Install scalable SVG icon into your user icon theme"),
-                            Button::new("Install Icon")
+                            Some("Install the scalable SVG icon into your theme."),
+                            Button::new("Install")
                                 .icon(&icons::DOWNLOAD)
                                 .on_press(|st: &mut State| match install_desktop_icon() {
                                     Ok(path) => st.show_toast(format!(
@@ -1400,6 +1400,7 @@ fn settings_pane_content(
         }
     };
 
+    let pane_key = format!("settings-pane-{}", s.settings_tab.label());
     scroll_view(
         ScrollSpec::default(),
         col()
@@ -1411,6 +1412,8 @@ fn settings_pane_content(
             .child(body),
         k,
     )
+    .key(pane_key)
+    .transition(Transition::opacity())
 }
 
 pub fn settings_modal(
@@ -1428,7 +1431,7 @@ pub fn settings_modal(
     let dialog_w = modal_width(viewport[0], 1080.0);
     let dialog_h = modal_height(viewport[1], 740.0);
 
-    let pref_section = RukaSidebarSection::new("Preferences")
+    let general_section = RukaSidebarSection::new("General")
         .row(
             ruka_sidebar_row(SettingsTab::Appearance.label(), ks)
                 .icon(SettingsTab::Appearance.icon())
@@ -1451,14 +1454,28 @@ pub fn settings_modal(
                 .build(ks),
         )
         .row(
+            ruka_sidebar_row(SettingsTab::Storage.label(), ks)
+                .icon(SettingsTab::Storage.icon())
+                .selected(s.settings_tab == SettingsTab::Storage)
+                .on_select(|st: &mut State, _| st.settings_tab = SettingsTab::Storage)
+                .build(ks),
+        );
+
+    let account_section = RukaSidebarSection::new("Account & Input")
+        .row(
             ruka_sidebar_row(SettingsTab::Trackers.label(), ks)
                 .icon(SettingsTab::Trackers.icon())
                 .selected(s.settings_tab == SettingsTab::Trackers)
                 .on_select(|st: &mut State, _| st.settings_tab = SettingsTab::Trackers)
                 .build(ks),
-        );
-
-    let system_section = RukaSidebarSection::new("Input & System")
+        )
+        .row(
+            ruka_sidebar_row(SettingsTab::Privacy.label(), ks)
+                .icon(SettingsTab::Privacy.icon())
+                .selected(s.settings_tab == SettingsTab::Privacy)
+                .on_select(|st: &mut State, _| st.settings_tab = SettingsTab::Privacy)
+                .build(ks),
+        )
         .row(
             ruka_sidebar_row(SettingsTab::Shortcuts.label(), ks)
                 .icon(SettingsTab::Shortcuts.icon())
@@ -1474,7 +1491,7 @@ pub fn settings_modal(
                 .build(ks),
         );
 
-    let sidebar_el = build_sidebar_pane(vec![pref_section], vec![system_section], None, ks);
+    let sidebar_el = build_sidebar_pane(vec![general_section, account_section], vec![], None, ks);
 
     let close_btn = ghost_icon_button(&icons::CLOSE)
         .help("Close Preferences")
@@ -1673,24 +1690,22 @@ pub fn details_modal(
         .child(Progress::new(Some(progress_frac)).build(k))
         .child(badges);
 
-    let actions = row()
-        .gap(8.0)
-        .flex_wrap()
-        .child(
-            Button::new(if entry.last_page > 0 {
-                "Continue"
-            } else {
-                "Read"
-            })
-            .icon(&icons::READER)
-            .disabled(!exists)
-            .on_press(move |st: &mut State| {
-                st.details_path = None;
-                st.open_cbz(open_path.clone());
-            })
-            .build(k),
-        )
-        .child(
+    let mut actions = row().gap(8.0).flex_wrap().child(
+        Button::new(if entry.last_page > 0 {
+            "Continue"
+        } else {
+            "Read"
+        })
+        .icon(&icons::READER)
+        .disabled(!exists)
+        .on_press(move |st: &mut State| {
+            st.details_path = None;
+            st.open_cbz(open_path.clone());
+        })
+        .build(k),
+    );
+    if entry.last_page > 0 {
+        actions = actions.child(
             ghost_icon_button(&icons::REFRESH)
                 .help("Start from Beginning")
                 .disabled(!exists)
@@ -1700,7 +1715,9 @@ pub fn details_modal(
                     st.open_cbz(restart_path.clone());
                 })
                 .build(k),
-        )
+        );
+    }
+    actions = actions
         .child(
             ghost_icon_button(&icons::FOLDER_OPEN)
                 .help("Reveal in File Manager")
@@ -2193,8 +2210,7 @@ pub fn link_tracker_modal(
     let dlg_h = (viewport[1] - 40.0).clamp(320.0, 680.0);
     let narrow_dlg = dlg_w < 580.0;
     let existing_id = s
-        .tracker_bindings
-        .get(&series_name.to_ascii_lowercase())
+        .lookup_tracker_binding(&series_name)
         .map(|b| b.media_id);
 
     let close_btn = ghost_icon_button(&icons::CLOSE)
@@ -2209,7 +2225,7 @@ pub fn link_tracker_modal(
         .py(16.0)
         .gap(10.0)
         .center_y()
-        .child(icon(&icons::STAR, 18.0).color(k.c.text_accent))
+        .child(icon(&icons::ANILIST, 18.0).color(k.c.text_accent))
         .child(
             col()
                 .grow(1.0)

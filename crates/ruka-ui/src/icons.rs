@@ -269,6 +269,20 @@ pub static PADDING_X: Icon = Icon {
     body: r#"<path d="M2.5 2.5v11M13.5 2.5v11" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><rect x="5.5" y="4" width="5" height="8" rx="1" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>"#,
 };
 
+/// Joined vertical panels indicating gapless Webtoon strip mode.
+pub static STRIP_GAPLESS: Icon = Icon {
+    name: "ruka-strip-gapless",
+    view: 16.0,
+    body: r#"<rect x="3.5" y="2.2" width="9" height="11.6" rx="1.2" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/><path d="M3.5 8h9" stroke="currentColor" stroke-width="1.35"/>"#,
+};
+
+/// Separated vertical panels indicating spaced Webtoon strip mode.
+pub static STRIP_SPACED: Icon = Icon {
+    name: "ruka-strip-spaced",
+    view: 16.0,
+    body: r#"<rect x="3.5" y="1.8" width="9" height="4.8" rx="1.1" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/><rect x="3.5" y="9.4" width="9" height="4.8" rx="1.1" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>"#,
+};
+
 /// Cloud upload icon for pending AniList sync queue.
 pub static CLOUD_UPLOAD: Icon = Icon {
     name: "ruka-cloud-upload",
@@ -281,4 +295,25 @@ pub static ANILIST: Icon = Icon {
     name: "ruka-anilist",
     view: 16.0,
     body: r#"<path d="M5.1 3.2 2.4 12.8h1.9l.55-2.1h2.4l.55 2.1h1.9L7 3.2H5.1Zm.2 5.9.75-2.95.75 2.95H5.3Z" fill="currentColor"/><path d="M10.1 3.2v9.6h3.6v-1.65h-1.8V3.2h-1.8Z" fill="currentColor"/>"#,
+};
+
+/// Stacked cylinder icon for Storage and cache settings.
+pub static DATABASE: Icon = Icon {
+    name: "ruka-database",
+    view: 16.0,
+    body: r#"<ellipse cx="8" cy="3.8" rx="5" ry="1.8" stroke="currentColor" stroke-width="1.35"/><path d="M3 3.8v8.4c0 1 2.24 1.8 5 1.8s5-.8 5-1.8V3.8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><path d="M3 8c0 1 2.24 1.8 5 1.8s5-.8 5-1.8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
+};
+
+/// Padlock icon for Privacy and App Lock settings.
+pub static LOCK: Icon = Icon {
+    name: "ruka-lock",
+    view: 16.0,
+    body: r#"<rect x="3.2" y="7" width="9.6" height="6.8" rx="1.6" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/><path d="M5.2 7V5.2a2.8 2.8 0 0 1 5.6 0V7" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
+};
+
+/// Stacked translucent planes icon for Transparency & Blur settings.
+pub static LAYERS: Icon = Icon {
+    name: "ruka-layers",
+    view: 16.0,
+    body: r#"<path d="M8 2.5 2.2 5.6 8 8.7l5.8-3.1L8 2.5Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/><path d="M2.2 9.4 8 12.5l5.8-3.1" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
